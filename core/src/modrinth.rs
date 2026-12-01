@@ -423,6 +423,13 @@ impl Client {
     /// Install a project (and its required dependencies) into an instance. `existing` is what
     /// `installed()` returned; an installed project gets its old file replaced. Returns display names.
     pub fn install(&self, game: &Path, req: &InstallRequest, loader: &str, mc: &str, existing: &[Installed]) -> Result<Vec<String>, String> {
+        self.install_with(game, req, loader, mc, existing, &[], &mut None)
+    }
+
+    /// `install`, where the mod ids in `elsewhere` come from another site (CurseForge) and count as provided, and a
+    /// mod id that no Modrinth project provides is put in `missing` (id, version range) along with the error.
+    pub fn install_with(&self, game: &Path, req: &InstallRequest, loader: &str, mc: &str, existing: &[Installed],
+                        elsewhere: &[String], missing: &mut Option<(String, String)>) -> Result<Vec<String>, String> {
         use crate::fit::Problem;
         let use_loader = req.loader_override.clone().unwrap_or_else(|| loader.to_lowercase());
         let cross = use_loader != loader.to_lowercase();
@@ -491,12 +498,13 @@ impl Client {
                         Problem::Breaks { .. } => soft.push(problem.describe(&name)),
                         Problem::Missing { id, range } | Problem::Outdated { id, range, .. } => {
                             if provided(&plan, id, range, &meta.kind) { continue }
+                            if matches!(problem, Problem::Missing { .. }) && elsewhere.contains(id) { continue }
                             if fabric {
                                 soft.push(problem.describe(&name)); // Connector's world: ids and versions don't map one to one
                                 continue;
                             }
                             let found = match &problem {
-                                Problem::Missing { .. } => self.find_mod(&mod_ctx, id)?,
+                                Problem::Missing { .. } => self.find_mod(mod_ctx.loader, mod_ctx.mc, id)?,
                                 _ => tracked_owner(game, folder, existing, id),
                             };
                             let pick = match found {
@@ -514,7 +522,10 @@ impl Client {
                                     next.push(plan.len() - 1);
                                 }
                                 _ => return Err(match &problem {
-                                    Problem::Missing { .. } => format!("{}, and Obelisk couldn't find it on Modrinth for Minecraft {mc}. Add it first, then try again.", problem.describe(&name)),
+                                    Problem::Missing { .. } => {
+                                        *missing = Some((id.clone(), range.clone()));
+                                        format!("{}, and Obelisk couldn't find it on Modrinth for Minecraft {mc}. Get {id} for {loader} {mc} from its author's page, put the jar in this pack's mods folder, then install {name} again.", problem.describe(&name))
+                                    }
                                     _ => format!("{}, and no newer version of it is available here. Update it first (or pick an older {name}).", problem.describe(&name)),
                                 }),
                             }
@@ -634,7 +645,7 @@ impl Client {
     }
 
     /// The Modrinth project whose jar provides this mod id, found by name (YUNG's API is "yungsapi" in the jar).
-    fn find_mod(&self, ctx: &Ctx, id: &str) -> Result<Option<String>, String> {
+    fn find_mod(&self, loader: &str, mc: &str, id: &str) -> Result<Option<String>, String> {
         let norm = |s: &str| s.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>();
         let want = norm(id);
         // Search matches words, and mod ids glue them together ("yungsapi"): try the id as written, with a common
@@ -645,14 +656,28 @@ impl Client {
             queries.push(format!("{stem} {}", &spaced[stem.len()..]));
         }
         if want.len() > 5 { queries.push(want[..want.len().div_ceil(2).max(4)].to_string()) }
+        let mut others: Vec<String> = Vec::new();
         for query in queries {
-            let q = SearchQuery { query, project_type: "mod".into(), loaders: loaders_for("mod", ctx.loader),
-                game_versions: vec![ctx.mc.to_string()], limit: 20, ..Default::default() };
+            let q = SearchQuery { query, project_type: "mod".into(), loaders: loaders_for("mod", loader),
+                game_versions: vec![mc.to_string()], limit: 20, ..Default::default() };
             let hits = self.search(&q)?;
-            let found = hits["hits"].as_array().into_iter().flatten()
+            let hits = hits["hits"].as_array().cloned().unwrap_or_default();
+            let found = hits.iter()
                 .find(|h| [h["slug"].as_str(), h["title"].as_str()].into_iter().flatten().any(|s| norm(s) == want))
                 .and_then(|h| h["project_id"].as_str().map(str::to_string));
             if found.is_some() { return Ok(found) }
+            others.extend(hits.iter().take(3).filter_map(|h| h["project_id"].as_str().map(str::to_string)));
+        }
+        // A mod id often differs from its project's name ("kaleidoscope_lib" vs "Kaleidoscope Library"): the top hits'
+        // newest jars say which mod ids they really are.
+        let mut seen = std::collections::HashSet::new();
+        others.retain(|p| seen.insert(p.clone()));
+        for project in others.iter().take(5) {
+            let versions = self.versions(project, &loaders_for("mod", loader), &[mc.to_string()], false)?;
+            let Some(file) = versions.first().and_then(|v| v.files.iter().find(|f| f.primary).or(v.files.first())) else { continue };
+            if crate::rangejar::meta(&self.agent, &file.url)?.is_some_and(|m| m.mods.iter().any(|(i, _)| i == id)) {
+                return Ok(Some(project.clone()));
+            }
         }
         Ok(None)
     }
@@ -939,4 +964,15 @@ mod tests {
         }
         assert!(pack.mods.contains_key("yungsapi"));
     }
+
+    /// Live: a mod id that is neither the slug nor the title ("architectury" is "architectury-api" / "Architectury API").
+    #[test]
+    #[ignore]
+    fn finds_a_dependency_by_its_mod_id() {
+        let mr = super::Client::new().unwrap();
+        let found = mr.find_mod("NeoForge", "1.21.1", "architectury").unwrap();
+        println!("architectury -> {found:?}");
+        assert_eq!(found.as_deref(), Some("lhGA9TYQ"));
+    }
+
 }

@@ -135,7 +135,7 @@ fn sort_field(sort: &str) -> u32 {
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]
-#[serde(rename_all = "camelCase", tag = "status")]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "status")]
 pub enum InstallOutcome {
     /// Installed; display names (root first, then dependencies).
     Done { names: Vec<String> },
@@ -469,6 +469,51 @@ impl Client {
 
     /// `place_first` for a check: the first file that loads (a download-blocked one counts: it can't be read here,
     /// and install hands it to the player), else the newest one's reason.
+    /// The CurseForge project whose jar provides this mod id at a version in `range` and loads in the pack, for a
+    /// library a Modrinth mod needs that only CurseForge hosts (Kaleidoscope End needs Kaleidoscope Lib). Found by
+    /// slug, then by name; the jar itself has to declare the id. (project id, its name), or None.
+    pub fn provider(&self, game: &Path, id: &str, range: &str, loader: &str, mc: &str) -> Result<Option<(u64, String)>, String> {
+        let norm = |s: &str| s.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>();
+        let want = norm(id);
+        let mut ids: Vec<u64> = Vec::new();
+        for slug in [id.replace('_', "-"), id.to_string()] {
+            if let Some(m) = self.id_by_slug(&slug)? { if !ids.contains(&m) { ids.push(m) } }
+        }
+        let q = SearchQuery { query: id.replace(['_', '-'], " "), project_type: "mod".into(), loader: loader.into(),
+            game_version: mc.into(), sort: "relevance".into(), limit: 20, ..Default::default() };
+        for h in self.search(&q)?["data"].as_array().into_iter().flatten() {
+            let hit = [h["slug"].as_str(), h["name"].as_str()].into_iter().flatten().any(|s| norm(s) == want);
+            if let Some(m) = h["id"].as_u64().filter(|m| hit && !ids.contains(m)) { ids.push(m) }
+        }
+        let pack = crate::fit::pack_cached(&game.join("mods"), loader, &crate::loader_version_of(game), mc);
+        for m in ids {
+            let project = self.project(m)?;
+            let mut files = by_preference(self.files(m, mc, loader)?);
+            files.truncate(5);
+            for f in files {
+                let Some(url) = f["downloadUrl"].as_str().filter(|u| !u.is_empty()) else {
+                    // Its author allows downloads only on curseforge.com, so the jar can't be read here: its file name
+                    // has to start with the mod id and carry a version in the range ("kaleidoscope_lib-1.1.1-neoforge-
+                    // mc1.21.1.jar"). The real jar is checked when the install runs again once it's downloaded.
+                    let file = f["fileName"].as_str().unwrap_or_default().to_lowercase().replace('-', "_");
+                    let version = file.strip_prefix(&format!("{}_", id.to_lowercase().replace('-', "_")))
+                        .map(|rest| rest.split(['_', '+']).next().unwrap_or_default().trim_end_matches(".jar").to_string())
+                        .filter(|v| v.starts_with(|c: char| c.is_ascii_digit()));
+                    let kind = if loader.eq_ignore_ascii_case("fabric") { "fabric" } else { "neoforge" };
+                    if version.is_some_and(|v| crate::fit::satisfies(&v, range, kind)) {
+                        return Ok(Some((m, project["name"].as_str().unwrap_or(id).to_string())));
+                    }
+                    continue;
+                };
+                let Some(meta) = crate::rangejar::meta(&self.agent, url)? else { continue };
+                let has = meta.mods.iter().any(|(i, v)| i == id && (v.is_empty() || crate::fit::satisfies(v, range, &meta.kind)));
+                let loads = !crate::fit::check(&meta, &pack, &[]).iter().any(|p| matches!(p, crate::fit::Problem::Unloadable(_)));
+                if has && loads { return Ok(Some((m, project["name"].as_str().unwrap_or(id).to_string()))) }
+            }
+        }
+        Ok(None)
+    }
+
     fn fit_first(&self, project: &Value, files: Vec<Value>, pack: Option<&crate::fit::Pack>) -> Result<Result<Value, String>, String> {
         let mut first_why = None;
         let tried = files.len();

@@ -45,6 +45,61 @@ fn cached(key: &str, f: impl FnOnce() -> Result<Option<String>, String>) -> Resu
     Ok(v)
 }
 
+/// An install error starting with this is followed by a CurseForge download (InstallOutcome::Blocked as JSON): a
+/// library whose author allows downloads only on curseforge.com. Once the player has it, the install runs again.
+pub const NEEDS_DOWNLOAD: &str = "curseforge-download: ";
+
+/// A Modrinth install (or check, with `dry`) whose missing libraries only CurseForge hosts (Kaleidoscope End needs
+/// Kaleidoscope Lib): each comes from CurseForge first, checked against the pack like any install, then the Modrinth
+/// install goes ahead. `cf_known` = CurseForge projects already in the pack. Without a key it's a plain Modrinth install.
+pub fn mr_install(mr: &modrinth::Client, cf: Option<&curseforge::Client>, game: &std::path::Path, req: &modrinth::InstallRequest,
+                  loader: &str, mc: &str, existing: &[modrinth::Installed], cf_known: &std::collections::HashSet<u64>) -> Result<Vec<String>, String> {
+    let mut missing = None;
+    let first = mr.install_with(game, req, loader, mc, existing, &[], &mut missing);
+    let (Err(e), Some(_)) = (&first, &missing) else { return first };
+    // Without a CurseForge key only Modrinth was searched: say how to search CurseForge too.
+    let Some(cf) = cf else {
+        return Err(e.replace(". Get ", ". Add your CurseForge API key in Settings → CurseForge API so Obelisk can look there too, or get "));
+    };
+    let mut e = e.clone();
+    let check = modrinth::InstallRequest { dry: true, ..req.clone() };
+    let (mut elsewhere, mut libs): (Vec<String>, Vec<(u64, String)>) = (Vec::new(), Vec::new());
+    let mut planned = Vec::new();
+    while let Some((id, range)) = missing.take() {
+        let needs = e.split(", and Obelisk couldn't find it").next().unwrap_or(&e).to_string();
+        match cf.provider(game, &id, &range, loader, mc)? {
+            Some((m, name)) if !libs.iter().any(|l| l.0 == m) && libs.len() < 4 => {
+                if let Some(why) = cf.check_install(game, m, loader, mc, cf_known)? {
+                    return Err(format!("{needs}; CurseForge has it ({name}), but {why}"));
+                }
+                elsewhere.push(id);
+                libs.push((m, name));
+            }
+            _ => return Err(e.replace("on Modrinth for", "on Modrinth or CurseForge for")),
+        }
+        match mr.install_with(game, &check, loader, mc, existing, &elsewhere, &mut missing) {
+            Ok(names) => { planned = names; break }
+            Err(next) if missing.is_some() => e = next,
+            Err(next) => return Err(next),
+        }
+    }
+    let mut names: Vec<String> = libs.iter().map(|l| format!("{} (from CurseForge)", l.1)).collect();
+    if req.dry {
+        names.extend(planned);
+        return Ok(names);
+    }
+    let mut known = cf_known.clone();
+    for (m, _) in &libs {
+        match cf.install(game, *m, None, loader, mc, &known)? {
+            curseforge::InstallOutcome::Done { .. } => { known.insert(*m); }
+            blocked @ curseforge::InstallOutcome::Blocked { .. } =>
+                return Err(format!("{NEEDS_DOWNLOAD}{}", serde_json::to_string(&blocked).map_err(|e| e.to_string())?)),
+        }
+    }
+    names.extend(mr.install(game, req, loader, mc, existing)?);
+    Ok(names)
+}
+
 /// A CurseForge project's Modrinth id.
 pub fn cf_to_mr(cf: &curseforge::Client, mr: &modrinth::Client, cf_id: u64) -> Result<Option<String>, String> {
     cached(&format!("cf:{cf_id}"), || {
@@ -97,6 +152,37 @@ mod tests {
     }
 
     /// Live: cargo test --lib crosssite -- --ignored (uses the CurseForge key saved in Obelisk).
+    #[test]
+    #[ignore]
+    fn modrinth_mod_gets_its_curseforge_only_library() {
+        // Kaleidoscope End (Modrinth) needs kaleidoscope_lib, which only CurseForge hosts.
+        let key = keyring::Entry::new("Obelisk", "curseforge-api-key").unwrap().get_password().unwrap();
+        let (cf, mr) = (crate::curseforge::Client::new(&key).unwrap(), crate::modrinth::Client::new().unwrap());
+        let req = crate::modrinth::InstallRequest { project_id: "kaleidoscope-end".into(), project_type: "mod".into(), dry: true, ..Default::default() };
+        let odyssey = std::path::Path::new("D:/Modding/Minecraft/Obelisk/Instances/Odyssey/minecraft");
+        if odyssey.exists() {
+            let cache = std::env::temp_dir().join("obelisk-cross-test-hashes.json");
+            let existing = mr.installed(odyssey, &cache).unwrap();
+            let dry = super::mr_install(&mr, Some(&cf), odyssey, &req, "NeoForge", "1.21.1", &existing, &Default::default());
+            println!("Odyssey dry: {dry:?}");
+            assert!(dry.is_ok());
+        }
+        // No CurseForge key: the error says how to let Obelisk search CurseForge too.
+        let nokey = super::mr_install(&mr, None, std::env::temp_dir().as_path(), &req, "NeoForge", "1.21.1", &[], &Default::default()).unwrap_err();
+        println!("no key: {nokey}");
+        assert!(nokey.contains("CurseForge API key") && nokey.contains("kaleidoscope_lib"));
+        // Its author allows downloads only on curseforge.com: the install hands back that download for the player.
+        let tmp = tempfile::tempdir().unwrap();
+        let real = crate::modrinth::InstallRequest { dry: false, ..req };
+        let err = super::mr_install(&mr, Some(&cf), tmp.path(), &real, "NeoForge", "1.21.1", &[], &Default::default()).unwrap_err();
+        let job: serde_json::Value = serde_json::from_str(err.strip_prefix(super::NEEDS_DOWNLOAD).unwrap()).unwrap();
+        println!("download {job}");
+        assert_eq!(job["name"], "Kaleidoscope Lib");
+        assert!(job["fileName"].as_str().unwrap().starts_with("kaleidoscope_lib-"));
+        assert!(job["indexToml"].as_str().unwrap().contains("project-id = 1752159"));
+        assert!(!tmp.path().join("mods").exists() || std::fs::read_dir(tmp.path().join("mods")).unwrap().next().is_none());
+    }
+
     #[test]
     #[ignore]
     fn farmers_delight_both_ways() {

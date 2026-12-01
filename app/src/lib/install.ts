@@ -1,7 +1,7 @@
 import { ask } from "@tauri-apps/plugin-dialog";
 import { api, type Hit, type Installed, type Instance, type Kind, type ProjectType, type Tags } from "./api";
 import { app, toast, toastError, pushOverlay, type PendingInstall } from "./state.svelte";
-import { cfToHit, manualDownload } from "./cf";
+import { cfToHit, curseforgeDownload, manualDownload } from "./cf";
 import { recheck, updatesFor } from "./updates.svelte";
 import { clearFits } from "./fitcheck.svelte";
 
@@ -162,8 +162,15 @@ export async function install(p: PendingInstall): Promise<boolean> {
     try {
       names = await api.install(app.target.id, req, p.world);
     } catch (e) {
-      // The mod says it doesn't work with something in the pack: the player decides.
       const msg = String(e);
+      // A library it needs is only downloadable on curseforge.com: that download first, then this install again.
+      const job = curseforgeDownload(e);
+      if (job) {
+        if ((job as any).names?.length) toast(`Installed ${(job as any).names.join(", ")} into ${into}.`);
+        await manualDownload(target.id, job, (ok) => { refreshInstalled(); if (ok) install(p); });
+        return true;
+      }
+      // The mod says it doesn't work with something in the pack: the player decides.
       if (!msg.startsWith("confirm: ")) throw e;
       const go = await ask(`${msg.slice(9)}\n\nInstall it anyway? It may crash the game.`,{ title: `Install ${hit.title}?`, kind: "warning", okLabel: "Install anyway", cancelLabel: "Cancel" });
       if (!go) return false;

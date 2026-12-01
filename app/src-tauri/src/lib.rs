@@ -388,8 +388,17 @@ async fn mr_install(app: tauri::AppHandle, mr: tauri::State<'_, Mr>, instance_id
             return mr.install(&root, &req, &inst.loader, &inst.minecraft, &existing);
         }
         let existing = mr.installed(&game, &cache)?;
-        mr.install(&game, &req, &inst.loader, &inst.minecraft, &existing)
+        cross_install(&mr, &game, &cache, &req, &inst.loader, &inst.minecraft, &existing)
     }).await
+}
+
+/// A Modrinth install whose missing libraries may come from CurseForge (when there's a key).
+fn cross_install(mr: &prism::modrinth::Client, game: &std::path::Path, cache: &std::path::Path, req: &prism::modrinth::InstallRequest, loader: &str, mc: &str,
+                 existing: &[prism::modrinth::Installed]) -> Result<Vec<String>, String> {
+    let cf = cf_client();
+    let known: std::collections::HashSet<u64> = cf.as_ref().map(|cf| prism::updates::cf_installed(game, cache, cf)).unwrap_or_default().into_iter()
+        .filter_map(|i| i.project_id.trim_start_matches("cf:").parse().ok()).collect();
+    prism::crosssite::mr_install(mr, cf.as_ref(), game, req, loader, mc, existing, &known)
 }
 
 /// Would this install work? The same decisions as an install (versions, what each jar needs, dependencies) with
@@ -413,7 +422,7 @@ async fn install_check(app: tauri::AppHandle, mr: tauri::State<'_, Mr>, instance
         }
         let req = prism::modrinth::InstallRequest { project_id, project_type, loader_override, dry: true, ..Default::default() };
         let existing = mr.installed(&game, &cache)?;
-        match mr.install(&game, &req, &inst.loader, &inst.minecraft, &existing) {
+        match cross_install(&mr, &game, &cache, &req, &inst.loader, &inst.minecraft, &existing) {
             Ok(_) => Ok(None),
             Err(e) if e == "nothing to install" => Ok(None),
             Err(e) if network(&e) => Err(e),
@@ -1187,7 +1196,7 @@ async fn apply_update(mr: tauri::State<'_, Mr>, instance_id: String, info: serde
             let mut existing = mr.installed(&game, &datadir::root().join("hashes"))?;
             existing.retain(|i| i.file_name != file_name && i.project_id != req.project_id);
             existing.push(prism::modrinth::Installed { project_id: req.project_id.clone(), version_id: String::new(), kind: kind.clone(), file_name });
-            mr.install(&game, &req, &inst.loader, &inst.minecraft, &existing)?;
+            cross_install(&mr, &game, &datadir::root().join("hashes"), &req, &inst.loader, &inst.minecraft, &existing)?;
             return Ok(None);
         }
         let cf = cf_required()?;

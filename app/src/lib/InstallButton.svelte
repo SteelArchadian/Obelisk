@@ -5,6 +5,7 @@
   import { cached, recheck, updateState } from "./updates.svelte";
   import { settings } from "./settings.svelte";
   import { fitOf } from "./fitcheck.svelte";
+  import { curseforgeDownload, manualDownload } from "./cf";
 
   let { hit, big = false }: { hit: Hit; big?: boolean } = $props();
   let busy = $state(false);
@@ -30,7 +31,10 @@
       if (job) toast(`${upd.update!.fileName} must be downloaded from curseforge.com: use Update in the profile's mods list.`);
       else toast(`Updated to ${upd.update!.name || upd.update!.fileName}.`);
     } catch (e) {
-      toastError(e);
+      // A new library it needs is only downloadable on curseforge.com: that download, then this update again.
+      const job = curseforgeDownload(e);
+      if (job) await manualDownload(id, job, (ok) => { if (ok) update(); });
+      else toastError(e);
     }
     await refreshInstalled();
     recheck(id).catch(() => {});

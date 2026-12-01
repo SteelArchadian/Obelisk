@@ -15,7 +15,7 @@
   import { isInstalled, nameKey, openProjectById, refreshInstalled, setTarget } from "./install";
   import { cfToHit } from "./cf";
   import { openLink } from "./account.svelte";
-  import { manualDownload } from "./cf";
+  import { curseforgeDownload, manualDownload } from "./cf";
   import { checkDupes, dupeState, flagged, ignoreDupes } from "./dupes.svelte";
   import CollabBadge from "./CollabBadge.svelte";
   import Favorites from "./Favorites.svelte";
@@ -322,7 +322,10 @@
       // Done: drop the button straight away (kept with the profile, so it counts down even after leaving it).
       else markUpdated(id, key);
     } catch (e) {
-      toast(`${f.fileName}: ${e}`);
+      // A new library it needs is only downloadable on curseforge.com: that download, then this update again.
+      const job = curseforgeDownload(e);
+      if (job) await manualDownload(id, job, (ok) => { if (ok) update(f); });
+      else toast(`${f.fileName}: ${e}`);
     }
     setUpdating(id, key, false);
     if (reload) {

@@ -83,12 +83,12 @@ let listening = false;
  * The author only allows downloads on curseforge.com: open the file page in the browser and
  * let Obelisk pick the file up from Downloads when it lands.
  */
-export async function manualDownload(instanceId: string, job: ManualDownload, onDone?: () => void) {
+export async function manualDownload(instanceId: string, job: ManualDownload, onDone?: (ok: boolean) => void) {
   if (!listening) {
     listening = true;
     await listen<{ name: string; ok: boolean; error: string | null }>("manual-download", (e) => {
       toast(e.payload.ok ? `${e.payload.name} downloaded and installed.` : `${e.payload.name}: ${e.payload.error}`);
-      doneCallbacks.splice(0).forEach((f) => f());
+      doneCallbacks.splice(0).forEach((f) => f(e.payload.ok));
     });
   }
   if (onDone) doneCallbacks.push(onDone);
@@ -102,4 +102,10 @@ export async function manualDownload(instanceId: string, job: ManualDownload, on
     toast(`${job.name}'s author only allows downloads on curseforge.com. Click Download there and Obelisk will finish the install.`);
   }
 }
-const doneCallbacks: (() => void)[] = [];
+const doneCallbacks: ((ok: boolean) => void)[] = [];
+
+/** The CurseForge download an install or update error asks for (a library only downloadable on curseforge.com). */
+export function curseforgeDownload(e: unknown): ManualDownload | null {
+  const msg = String(e), tag = "curseforge-download: ";
+  return msg.startsWith(tag) ? JSON.parse(msg.slice(tag.length)) : null;
+}

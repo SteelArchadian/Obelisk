@@ -935,7 +935,7 @@ fn dispatch(cmd: &str, args: &Value, jobs: &Shared, app: &tauri::AppHandle) -> R
                 let mut existing = mr.installed(&dir, &super::datadir::root().join("hashes"))?;
                 existing.retain(|i| i.file_name != file && i.project_id != project);
                 existing.push(prism::modrinth::Installed { project_id: project, version_id: String::new(), kind: info.kind.clone(), file_name: file.into() });
-                mr.install(&dir, &req, &loader, &mc, &existing)?;
+                super::cross_install(&mr, &dir, &super::datadir::root().join("hashes"), &req, &loader, &mc, &existing).map_err(|e| needs_download(e, file))?;
             } else {
                 let cf = cf.ok_or("no CurseForge API key in Obelisk's Settings")?;
                 let (m, f) = (info.project_id.parse().map_err(|_| "bad project id")?, up.id.parse().map_err(|_| "bad file id")?);
@@ -970,7 +970,7 @@ fn dispatch(cmd: &str, args: &Value, jobs: &Shared, app: &tauri::AppHandle) -> R
             } else {
                 let existing = mr.installed(&dir, &cache)?;
                 let req = prism::modrinth::InstallRequest { project_id: project.clone(), project_type: "mod".into(), version_id: version, loader_override: None, force: false, dry: false };
-                mr.install(&dir, &req, &loader, &mc, &existing)?
+                super::cross_install(&mr, &dir, &cache, &req, &loader, &mc, &existing).map_err(|e| needs_download(e, &project))?
             };
             changed(&dir, &format!("mod-install {project}"));
             Ok(json!({ "installed": names, "duplicates": prism::dupes::find(&dir) }))
@@ -3569,5 +3569,18 @@ mod diag_tests {
             "-Xlog:safepoint:file=C:/x.log", "-XX:SafepointTimeoutDelay=abc"] {
             assert!(diag_flags(&json!({ "diag": [bad] })).is_err(), "{bad}");
         }
+    }
+}
+
+/// A library only downloadable on curseforge.com (crosssite::NEEDS_DOWNLOAD): the user has to click Download there,
+/// so the AI queues it for them instead of retrying.
+fn needs_download(e: String, what: &str) -> String {
+    match e.strip_prefix(prism::crosssite::NEEDS_DOWNLOAD) {
+        Some(job) => {
+            let job: Value = serde_json::from_str(job).unwrap_or_default();
+            format!("{what} needs {}, which CurseForge only lets people download on its website ({}). Nothing was changed.                 Queue it for the user: in Obelisk, install {what} again and click Download on the CurseForge page that opens; Obelisk finishes the rest.",
+                job["name"].as_str().unwrap_or("a library"), job["page"].as_str().unwrap_or_default())
+        }
+        None => e,
     }
 }

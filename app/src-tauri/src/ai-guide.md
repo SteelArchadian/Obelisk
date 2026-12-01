@@ -32,6 +32,7 @@ the time (noon) and weather, stops mob spawning, removes hostile mobs within 96 
 the east, shadows fall west) | "noon" (short shadows) | "afternoon" | "evening" (sun in the west, shadows fall east) |
 "night" (adds night vision) | ticks | "cycle" (left running); spawning: true; protect: false; photo_world: false.
 For shadow or lighting tests pick the time so the shadows fall toward the camera's side you want, then frame.
+Tests run with shaders off unless you pass shaders: true; without shaders blocks cast no shadows at all.
 A scene, or any run with shot, punch or record steps, also turns off for that run the mods that move the camera or slow
 the window on their own (AFK and respawn cinematics, teleport fly-ins, Dynamic FPS) and hides chat.
 
