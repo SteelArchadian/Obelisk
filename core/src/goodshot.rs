@@ -110,9 +110,39 @@ pub fn not_ready(q: &Value) -> Option<String> {
     None
 }
 
+/// What's wrong with where the camera is, before any picture is judged (none = fine). A shot of a dead, drowning or
+/// burning player, or of the floor or the empty sky, proves nothing: retrying won't help, the step before it must aim.
+/// `free_aim`: the caller asked for a steep angle on purpose (allowPitch) or a target is tracked.
+pub fn bad_view(q: &Value, free_aim: bool) -> Option<String> {
+    let p = &q["player"];
+    if p["dead"] == true || p["health"].as_f64().is_some_and(|h| h <= 0.0) {
+        return Some("the player is dead: the scene let something kill them (mobs, drowning, fall, lava)".into())
+    }
+    if p["underwater"] == true { return Some("the camera is underwater".into()) }
+    if p["inLava"] == true { return Some("the player is in lava".into()) }
+    if free_aim || p["tracking"] == true { return None }
+    let pitch = q["camera"]["pitch"].as_f64().or_else(|| p["pitch"].as_f64())?;
+    if pitch > 60.0 { return Some(format!("the camera points at the ground (pitch {pitch:.0}): frame, look_at or aim at the subject first")) }
+    if pitch < -60.0 { return Some(format!("the camera points at the sky (pitch {pitch:.0}): frame, look_at or aim at the subject first")) }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bad_view_catches_floor_sky_death_water() {
+        let q = |pitch: f64, extra: Value| { let mut p = json!({"pitch": pitch, "health": 20.0}); for (k, v) in extra.as_object().unwrap() { p[k] = v.clone() } json!({"player": p, "camera": {"pitch": pitch}}) };
+        assert!(bad_view(&q(80.0, json!({})), false).unwrap().contains("ground"));
+        assert!(bad_view(&q(-75.0, json!({})), false).unwrap().contains("sky"));
+        assert_eq!(bad_view(&q(10.0, json!({})), false), None);
+        assert_eq!(bad_view(&q(80.0, json!({"tracking": true})), false), None, "a tracked target may sit below");
+        assert_eq!(bad_view(&q(80.0, json!({})), true), None, "allowPitch");
+        assert!(bad_view(&q(10.0, json!({"dead": true})), true).unwrap().contains("dead"));
+        assert!(bad_view(&q(10.0, json!({"health": 0.0})), false).unwrap().contains("dead"));
+        assert!(bad_view(&q(10.0, json!({"underwater": true})), false).unwrap().contains("underwater"));
+    }
 
     fn flat(w: u32, h: u32, c: [u8; 3]) -> Vec<u8> { (0..w * h).flat_map(|_| [c[0], c[1], c[2], 255]).collect() }
 

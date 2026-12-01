@@ -1,6 +1,6 @@
 <script lang="ts">
   import { settings } from "./settings.svelte";
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { api, compact, ago, envLabel, versionsLabel, TYPES, type Hit, type Tags, type ProjectType } from "./api";
   import { projectUrl, authorUrl } from "./links";
   import { app, pushOverlay } from "./state.svelte";
@@ -11,6 +11,7 @@
   import SourceBadges from "./SourceBadges.svelte";
   import InstallButton from "./InstallButton.svelte";
   import TargetChip from "./TargetChip.svelte";
+  import { checkFits, fitOf } from "./fitcheck.svelte";
 
   const SORTS = [
     { id: "relevance", label: "Relevancy" },
@@ -67,7 +68,12 @@
     (tags?.categories ?? []).filter((c) => c.project_type === app.browseType && c.header !== "resolutions"),
   );
   let loaderNames = $derived(new Set((tags?.loaders ?? []).map((l) => l.name)));
-  let shown = $derived(hits.filter((h) => !(hideInstalled && isInstalled(h)) && !(hideLibraries && isLibrary(h)) && !(hideIncompatible && !runs(h))));
+  // Past the quick filter, each result is checked the way an install decides (its jar's needs, its dependencies);
+  // one that can't load hides too, and the note under the bar says how many.
+  let candidates = $derived(hits.filter((h) => !(hideInstalled && isInstalled(h)) && !(hideLibraries && isLibrary(h)) && !(hideIncompatible && !runs(h))));
+  let wontLoad = $derived(candidates.filter((h) => !isInstalled(h) && fitOf(h)?.ok === false));
+  let shown = $derived(hideIncompatible ? candidates.filter((h) => !wontLoad.includes(h)) : candidates);
+  $effect(() => { const todo = app.target ? candidates.filter((h) => !isInstalled(h) && runs(h)) : []; untrack(() => checkFits(todo)); });
 
   onMount(() => {
     tagsOnce().then((t) => (tags = t)).catch(() => {});
@@ -266,6 +272,9 @@
     <div class="note">Category filters use Modrinth's categories, so CurseForge results are hidden while one is picked.</div>
   {/if}
 
+  {#if app.target && hideIncompatible && wontLoad.length}
+    <div class="note">{wontLoad.length} hidden: {wontLoad.length === 1 ? "it needs" : "they need"} something that won't load in {app.target.name}. <button class="link" onclick={() => (hideIncompatible = false)}>Show</button></div>
+  {/if}
   <div class="results">
     {#if view === "tiles"}
       <div class="tiles" style:--tile="{tile}px">

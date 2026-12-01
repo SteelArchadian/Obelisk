@@ -429,6 +429,63 @@ impl Client {
         }
     }
 
+    /// What `install` would decide, with nothing written: the best file that loads in the pack and the same for each
+    /// required dependency. Jars are read by ranges (rangejar.rs). `Ok(None)` = it would install; `Ok(Some(why))` =
+    /// it won't load; `Err` = the check itself failed (network), which says nothing about the mod.
+    pub fn check_install(&self, game: &Path, mod_id: u64, loader: &str, mc: &str, installed: &HashSet<u64>) -> Result<Option<String>, String> {
+        let project = self.project(mod_id)?;
+        let candidates = by_preference(self.files(mod_id, mc, if is_mod_class(&project) { loader } else { "" })?);
+        if candidates.is_empty() {
+            return Ok(Some(format!("no file for Minecraft {mc} / {loader}")));
+        }
+        let Some(folder) = folder_for_class(project["classId"].as_u64().unwrap_or(6)) else { return Ok(None) };
+        let pack = (folder == "mods").then(|| crate::fit::pack_cached(&game.join("mods"), loader, &crate::loader_version_of(game), mc));
+        let name = project["name"].as_str().unwrap_or_default().to_string();
+        let file = match self.fit_first(&project, candidates, pack.as_ref())? {
+            Ok(f) => f,
+            Err(why) => return Ok(Some(why)),
+        };
+        let mut seen = installed.clone();
+        seen.insert(mod_id);
+        let mut queue = required_deps(&file);
+        let mut depth = 0;
+        while !queue.is_empty() && depth < 8 {
+            let mut next = Vec::new();
+            for dep in queue {
+                if !seen.insert(dep) { continue }
+                let dp = self.project(dep)?;
+                let files = by_preference(self.files(dep, mc, loader)?);
+                if files.is_empty() { continue } // install goes ahead without it too (named "no file")
+                match self.fit_first(&dp, files, pack.as_ref())? {
+                    Ok(df) => next.extend(required_deps(&df)),
+                    Err(why) => return Ok(Some(format!("{name} needs {}, but {why}", dp["name"].as_str().unwrap_or("dependency")))),
+                }
+            }
+            queue = next;
+            depth += 1;
+        }
+        Ok(None)
+    }
+
+    /// `place_first` for a check: the first file that loads (a download-blocked one counts: it can't be read here,
+    /// and install hands it to the player), else the newest one's reason.
+    fn fit_first(&self, project: &Value, files: Vec<Value>, pack: Option<&crate::fit::Pack>) -> Result<Result<Value, String>, String> {
+        let mut first_why = None;
+        let tried = files.len();
+        for f in files {
+            let Some(pack) = pack else { return Ok(Ok(f)) };
+            let Some(url) = f["downloadUrl"].as_str().filter(|u| !u.is_empty()) else { return Ok(Ok(f)) };
+            let unloadable = crate::rangejar::meta(&self.agent, url)?.and_then(|m| crate::fit::check(&m, pack, &[]).into_iter()
+                .find(|p| matches!(p, crate::fit::Problem::Unloadable(_))));
+            match unloadable {
+                Some(p) => { first_why.get_or_insert(p.describe(&format!("{} ({})", project["name"].as_str().unwrap_or_default(), f["fileName"].as_str().unwrap_or_default()))); }
+                None => return Ok(Ok(f)),
+            }
+        }
+        let why = first_why.unwrap_or_default();
+        Ok(Err(if tried > 1 { format!("{why} (and the {} files before it don't fit either)", tried - 1) } else { why }))
+    }
+
     /// Place the first of these files (best first) that loads in the pack; when none does, the newest one's reason.
     fn place_first(&self, game: &Path, project: &Value, files: Vec<Value>, folder: &str,
                    have: &mut Option<std::collections::HashMap<String, Vec<String>>>, pack: Option<&crate::fit::Pack>) -> Result<(Placed, Value), String> {

@@ -4,11 +4,14 @@
   import { compat, install, isInstalled, refreshInstalled } from "./install";
   import { cached, recheck, updateState } from "./updates.svelte";
   import { settings } from "./settings.svelte";
+  import { fitOf } from "./fitcheck.svelte";
 
   let { hit, big = false }: { hit: Hit; big?: boolean } = $props();
   let busy = $state(false);
 
   let c = $derived(compat(hit, app.target));
+  /** The install check's answer (fitcheck): a mod whose own versions match can still need something that doesn't. */
+  let fit = $derived(fitOf(hit));
   let has = $derived(!!app.target && !!isInstalled(hit));
   /** The installed file's pending update, from the profile's last update check. */
   let upd = $derived.by(() => {
@@ -49,6 +52,8 @@
   <span class="state" class:big>Installed</span>
 {:else if busy}
   <button class="btn" class:big disabled>Installing…</button>
+{:else if fit && !fit.ok}
+  <span class="why" class:big title={fit.why}>Won't load in {app.target?.name}</span>
 {:else if !c.ok && c.connector && settings.connector}
   <div class="pair">
     <span class="why" title="No NeoForge build">{c.reason}</span>

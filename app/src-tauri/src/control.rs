@@ -931,7 +931,7 @@ fn dispatch(cmd: &str, args: &Value, jobs: &Shared, app: &tauri::AppHandle) -> R
             if let Some((project, version)) = on_mr {
                 let project_type = match info.kind.as_str() { "resourcepacks" => "resourcepack", "shaderpacks" => "shader", _ => "mod" };
                 let req = prism::modrinth::InstallRequest { project_id: project.clone(), project_type: project_type.into(),
-                    version_id: Some(version), loader_override: None, force: false };
+                    version_id: Some(version), loader_override: None, force: false, dry: false };
                 let mut existing = mr.installed(&dir, &super::datadir::root().join("hashes"))?;
                 existing.retain(|i| i.file_name != file && i.project_id != project);
                 existing.push(prism::modrinth::Installed { project_id: project, version_id: String::new(), kind: info.kind.clone(), file_name: file.into() });
@@ -969,7 +969,7 @@ fn dispatch(cmd: &str, args: &Value, jobs: &Shared, app: &tauri::AppHandle) -> R
                 }
             } else {
                 let existing = mr.installed(&dir, &cache)?;
-                let req = prism::modrinth::InstallRequest { project_id: project.clone(), project_type: "mod".into(), version_id: version, loader_override: None, force: false };
+                let req = prism::modrinth::InstallRequest { project_id: project.clone(), project_type: "mod".into(), version_id: version, loader_override: None, force: false, dry: false };
                 mr.install(&dir, &req, &loader, &mc, &existing)?
             };
             changed(&dir, &format!("mod-install {project}"));
@@ -1224,11 +1224,11 @@ pub(crate) fn game_test(args: &Value, jobs: &Shared) -> Result<Value, String> {
     }
     let scene = preset.as_deref() == Some("scene");
     // scene: a small flat grass world with time, weather and spawning frozen, for scripted situations (summon, punch,
-    // shot steps). Midnight with night vision: as bright as day to the camera, and undead don't burn. The chat's own
-    // test_world or world wins.
+    // shot steps). Noon with the daylight cycle off (user 11-27: night shots and cycling time made bad pictures);
+    // summoned undead don't burn (the harness clears fire on obt_nofire mobs). The chat's own test_world or world wins.
     if scene && ["test_world", "world", "new_world"].iter().all(|k| o.get(*k).is_none_or(Value::is_null)) {
         o.insert("test_world".into(), json!({ "layers": [{ "block": "minecraft:grass_block", "height": 1 }], "border": 64, "game_mode": "creative",
-            "setup": ["gamerule doDaylightCycle false", "time set midnight", "gamerule doWeatherCycle false", "weather clear",
+            "setup": ["gamerule doDaylightCycle false", "time set noon", "gamerule doWeatherCycle false", "weather clear",
                 "gamerule doMobSpawning false", "gamerule doPatrolSpawning false", "gamerule doTraderSpawning false", "kill @e[type=!player]"] }));
     }
     let mut steps: Vec<Value> = match preset.clone().filter(|_| !dyno && !scene) {
@@ -1241,7 +1241,7 @@ pub(crate) fn game_test(args: &Value, jobs: &Shared) -> Result<Value, String> {
     o.remove("tests");
     if scene {
         // Shots taken before the terrain is drawn show only fog.
-        steps.splice(0..0, [json!({ "cmd": "effect give @s minecraft:night_vision infinite 0 true" }), json!({ "wait_chunks": 20 }), json!({ "settle": 15 })]);
+        steps.splice(0..0, [json!({ "wait_chunks": 20 }), json!({ "settle": 15 })]);
     }
     steps.extend(o.remove("steps").and_then(|s| s.as_array().cloned()).unwrap_or_default());
     let purpose = o.get("purpose").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -1294,7 +1294,36 @@ pub(crate) fn game_test(args: &Value, jobs: &Shared) -> Result<Value, String> {
     // title_shot: a picture of the title screen (pack logo, menu) before the world opens; Speed Loader waits on the menu.
     let title_shot = o.remove("title_shot").and_then(|v| v.as_bool()).unwrap_or(false);
     if title_shot && !has(&jvm, "menuWait=") { jvm.push(json!("-Dspeedloader.menuWait=12")); }
-    let visual = scene || title_shot || steps.iter().any(|s| ["shot", "punch", "record", "track"].iter().any(|k| s.get(*k).is_some()));
+    let visual = scene || title_shot || steps.iter().any(|s| ["shot", "punch", "record", "track", "frame", "look_at", "summon", "camera"].iter().any(|k| s.get(*k).is_some()));
+    // Photo world (user 11-27, fail #80: shots at night, time drifting to dusk, players drowning or killed mid-proof):
+    // every visual run first freezes the time and weather, stops mob spawning, removes hostile mobs nearby and makes
+    // the player unkillable (hidden effects). The run's own steps come after, so they can still change any of it.
+    // Options: time "morning" | "noon" | "afternoon" | "evening" | "night" | ticks | "cycle" (leave it running);
+    // spawning: true keeps spawning and hostiles; protect: false leaves the player mortal; photo_world: false skips it all.
+    let photo = visual && o.remove("photo_world").and_then(|v| v.as_bool()).unwrap_or(true);
+    let time = o.remove("time");
+    let spawning = o.remove("spawning").and_then(|v| v.as_bool()).unwrap_or(false);
+    let protect = o.remove("protect").and_then(|v| v.as_bool()).unwrap_or(true);
+    // Day unless night is needed (user 11-29): a visual run that makes it night without saying why gets a warning.
+    let why_night = o.remove("why_night").and_then(|v| v.as_str().map(String::from)).filter(|w| !w.trim().is_empty());
+    let mut pre_warnings: Vec<String> = Vec::new();
+    if visual && why_night.is_none() {
+        let night_ticks = |t: i64| (13000..23000).contains(&t.rem_euclid(24000));
+        let night_cmd = |c: &str| {
+            let c = c.trim().trim_start_matches('/').to_lowercase();
+            c.strip_prefix("time set ").is_some_and(|t| t.trim() == "night" || t.trim() == "midnight" || t.trim().parse::<i64>().is_ok_and(night_ticks))
+        };
+        let by_time = match &time { Some(Value::String(t)) => t == "night" || t == "midnight", Some(Value::Number(n)) => n.as_i64().is_some_and(night_ticks), _ => false };
+        let by_setup = ["test_world", "world"].iter().filter_map(|k| o.get(*k)).filter_map(|w| w["setup"].as_array()).flatten()
+            .filter_map(|c| c.as_str()).any(night_cmd);
+        let by_step = steps.iter().filter_map(|s| s["cmd"].as_str()).any(night_cmd);
+        if by_time || by_setup || by_step {
+            pre_warnings.push("night shots without why_night: photo tests run in daylight unless night is the point; set why_night: \"<reason>\" or drop the night".into());
+        }
+    }
+    if photo {
+        steps.splice(0..0, super::game::photo_setup(time.as_ref(), spawning, protect)?);
+    }
     if visual {
         if o.get("visual").is_none() { o.insert("visual".into(), json!(true)); }
         let mut off = o.get("disable_mods").and_then(|a| a.as_array().cloned()).unwrap_or_default();
@@ -1330,15 +1359,17 @@ pub(crate) fn game_test(args: &Value, jobs: &Shared) -> Result<Value, String> {
     let id = launch(&la, jobs).inspect_err(|_| if let Some(f) = &bridge { let _ = std::fs::remove_file(f); })?["job"].as_u64().ok_or("launch gave no job")? as u32;
     super::game::progress(id, |p| { p.phase = "launching".into(); p.steps = steps.len(); });
     let jobs2 = jobs.clone();
+    let early_warnings = pre_warnings.clone();
     let run = move || {
-        let result = run_test(id, steps, scenario_timeout, dyno, title_shot, &jobs2, &dir).unwrap_or_else(|e| json!({ "job": id, "error": e }));
+        let mut result = run_test(id, steps, scenario_timeout, dyno, title_shot, &jobs2, &dir).unwrap_or_else(|e| json!({ "job": id, "error": e }));
+        if !pre_warnings.is_empty() { if let Some(o) = result.as_object_mut() { o.insert("warnings".into(), json!(pre_warnings)); } }
         if let Some(f) = &bridge { let _ = std::fs::remove_file(f); }
         super::game::progress(id, |p| { p.phase = "done".into(); p.result = Some(result.clone()); });
         result
     };
     if background {
         std::thread::spawn(run);
-        return Ok(json!({ "job": id, "background": true, "queued_until_away": away_wait,
+        return Ok(json!({ "job": id, "background": true, "queued_until_away": away_wait, "warnings": early_warnings,
             "note": "game_result {job} for progress or the result; game_stop {job} to take over; game_query/game_cmd work any time." }));
     }
     Ok(run())
@@ -1466,7 +1497,17 @@ fn run_test(id: u32, steps: Vec<Value>, scenario_timeout: u64, dyno: bool, title
     })).unwrap_or(Value::Null);
     let lightning = prism::lightning::runs(dir, 1).into_iter().next().map(|r| json!(r)).unwrap_or(Value::Null);
     if dyno { scenario = dyno_result(dir, done["started"].as_u64().unwrap_or(0)) }
-    Ok(json!({ "job": id, "state": done["state"], "detail": done["detail"], "stages": stages, "profile": profile,
+    // A failed scenario ends the game early (Obelisk quits it); say so in the detail, not only deep in the result.
+    let mut detail = done["detail"].clone();
+    if scenario["ok"] == false {
+        let why = format!("scenario failed{}: {}",
+            scenario["failedStep"].as_u64().map(|n| format!(" at step {n}")).unwrap_or_default(),
+            scenario["error"].as_str().unwrap_or("unknown error"));
+        let d = match detail.as_str() { Some(d) if !d.is_empty() => format!("{why}; then {d}"), _ => why };
+        update(jobs, id, |j| j.detail = d.clone());
+        detail = json!(d);
+    }
+    Ok(json!({ "job": id, "state": done["state"], "detail": detail, "scenarioOk": scenario["ok"] != false, "stages": stages, "profile": profile,
         "titleShot": title, "scenario": scenario, "log": log, "lightning": lightning }))
 }
 
@@ -2513,41 +2554,9 @@ fn run_game(jobs: Shared, id: u32, dir: PathBuf, lock: String, eta: u64, timeout
     let got = loop {
         if let Ok(Some(s)) = child.try_wait() { break s.code() == Some(0); }
         let queue = bench(&["queue"]).output().ok().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
-        let d = match (if exclusive { user_not_away() } else { user_playing() }, queue) {
-            (Some(p), _) if exclusive => Some(format!("waiting until the user is away ({p})")),
-            (Some(p), _) => Some(format!("waiting: the user is playing ({p})")),
-            (None, Some(q)) => {
-                // Only what really blocks this run: the exclusive holder, shared runs in this copy (all of them for a
-                // perf run), or a perf run queued first (it only goes first once the user is away).
-                let held = &q["held"];
-                let shared: Vec<String> = q["shared"].as_array().into_iter().flatten()
-                    .filter(|s| exclusive || s["copy"].as_str() == Some(copy.as_str()))
-                    .map(|s| format!("{} in {} (until {})", s["owner"].as_str().unwrap_or("?"), s["copy"].as_str().unwrap_or("?"),
-                        s["expected_end"].as_str().unwrap_or("?"))).collect();
-                let perf: Vec<&str> = q["waiting"].as_array().into_iter().flatten()
-                    .filter(|w| w["copy"].is_null() && w["owner"].as_str() != Some(lock.as_str())).filter_map(|w| w["owner"].as_str()).collect();
-                Some(if let Some(o) = held["owner"].as_str() {
-                    format!("waiting for the bench lock: {o} has it, expected to end {}", held["expected_end"].as_str().unwrap_or("?"))
-                } else if !shared.is_empty() {
-                    format!("waiting for the bench lock: shared by {}", shared.join(", "))
-                } else if !exclusive && !perf.is_empty() {
-                    format!("waiting for the bench lock: perf runs go first while the user is away ({})", perf.join(", "))
-                } else {
-                    // Otherwise it's first come, first served: name the runs queued ahead of this one.
-                    let waiting: Vec<&str> = q["waiting"].as_array().into_iter().flatten().filter_map(|w| w["owner"].as_str()).collect();
-                    match waiting.iter().position(|o| *o == lock.as_str()) {
-                        Some(n) if n > 0 => format!("waiting for the bench lock: {n} run{} queued ahead, first {}", if n == 1 { "" } else { "s" }, waiting[0]),
-                        // benchlock also waits for free memory (RAM_PER_GAME_GB): say so, not "checking" (Overseer 11-26:
-                        // job 3572 sat 25 min with 6 GB free behind that text).
-                        _ => match free_ram_gb() {
-                            Some(gb) if gb < 10.0 => format!("waiting for free memory: {gb:.1} GB free, a test game needs 10 GB"),
-                            _ => format!("waiting for the bench lock (checking that no game is running in {copy})"),
-                        },
-                    }
-                })
-            }
-            _ => None,
-        };
+        // Only exclusive runs wait for the user to leave; only measured shared runs wait for their game (KB #293).
+        let d = obelisk_core::benchwait::label(exclusive, measured, if exclusive { user_not_away() } else { None },
+            if exclusive { None } else { user_playing() }, queue.as_ref(), &copy, &lock, free_ram_gb());
         // Its place in line (Overseer 11-16: say "queued #n", don't look like a failure).
         let place = bench(&["queue"]).output().ok().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
             .and_then(|q| q["waiting"].as_array().and_then(|w| w.iter().position(|w| w["owner"].as_str() == Some(lock.as_str()))));
@@ -2559,7 +2568,7 @@ fn run_game(jobs: Shared, id: u32, dir: PathBuf, lock: String, eta: u64, timeout
         if let Some(d) = d { update(&jobs, id, |j| if j.detail != KILLED { j.detail = d }); }
         std::thread::sleep(Duration::from_secs(15));
     };
-    update(&jobs, id, |j| if j.detail.starts_with("queued #") || j.detail.starts_with("waiting for the bench lock") || j.detail.starts_with("waiting: the user is playing") { j.detail.clear() });
+    update(&jobs, id, |j| if j.detail.starts_with("queued #") || j.detail.starts_with("waiting for the bench lock") || j.detail.starts_with("waiting: the user is playing") || j.detail.starts_with("waiting for a test slot") { j.detail.clear() });
     update(&jobs, id, |j| j.helper_pid = None);
     if !got {
         // The ticket names Obelisk's own pid, which stays alive, so benchlock.py never reaps it: a killed or failed

@@ -3,6 +3,7 @@ import { api, type Hit, type Installed, type Instance, type Kind, type ProjectTy
 import { app, toast, toastError, pushOverlay, type PendingInstall } from "./state.svelte";
 import { cfToHit, manualDownload } from "./cf";
 import { recheck, updatesFor } from "./updates.svelte";
+import { clearFits } from "./fitcheck.svelte";
 
 let tagsPromise: Promise<Tags> | null = null;
 /** Modrinth tags (categories, loaders, versions) fetched once per session. */
@@ -50,6 +51,7 @@ export async function setTarget(inst: Instance | null) {
 export async function refreshInstalled() {
   const inst = app.target;
   if (!inst) return;
+  clearFits(); // what fits depends on what's in the pack
   // CurseForge files are matched in a quick call of their own, alongside Modrinth's.
   const cfQuick = api.cfInstalled(inst.id).catch(() => [] as Installed[]);
   try {

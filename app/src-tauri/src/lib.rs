@@ -392,6 +392,36 @@ async fn mr_install(app: tauri::AppHandle, mr: tauri::State<'_, Mr>, instance_id
     }).await
 }
 
+/// Would this install work? The same decisions as an install (versions, what each jar needs, dependencies) with
+/// nothing written; Browse hides results that can't load. `Ok(None)` fits, `Ok(Some(why))` won't load, `Err` = the
+/// check itself failed (offline, site down): that says nothing about the mod, so nothing is hidden for it.
+#[tauri::command]
+async fn install_check(app: tauri::AppHandle, mr: tauri::State<'_, Mr>, instance_id: String, project_id: String, project_type: String, loader_override: Option<String>) -> Result<Option<String>, String> {
+    let mr = mr.inner().clone();
+    let inst = instance(&instance_id)?;
+    let (game, cache) = (game(&instance_id)?, hash_cache(&app)?);
+    blocking(move || {
+        let network = |e: &str| e.contains("Modrinth: ") || e.contains("CurseForge: ") || e.contains("download: ");
+        if let Some(cf_id) = project_id.strip_prefix("cf:") {
+            let Some(cf) = cf_client() else { return Err("no CurseForge key".to_string()) };
+            let mod_id: u64 = cf_id.parse().map_err(|_| "bad CurseForge id")?;
+            let loader = loader_override.unwrap_or_else(|| inst.loader.clone());
+            let mut known: std::collections::HashSet<u64> = prism::updates::cf_installed(&game, &cache, &cf).into_iter()
+                .filter_map(|i| i.project_id.trim_start_matches("cf:").parse().ok()).collect();
+            if !loader.eq_ignore_ascii_case(&inst.loader) { known.insert(prism::curseforge::FABRIC_API); }
+            return cf.check_install(&game, mod_id, &loader, &inst.minecraft, &known);
+        }
+        let req = prism::modrinth::InstallRequest { project_id, project_type, loader_override, dry: true, ..Default::default() };
+        let existing = mr.installed(&game, &cache)?;
+        match mr.install(&game, &req, &inst.loader, &inst.minecraft, &existing) {
+            Ok(_) => Ok(None),
+            Err(e) if e == "nothing to install" => Ok(None),
+            Err(e) if network(&e) => Err(e),
+            Err(e) => Ok(Some(e)),
+        }
+    }).await
+}
+
 // ---- Sync from other launchers ----
 
 #[tauri::command]
@@ -1152,7 +1182,7 @@ async fn apply_update(mr: tauri::State<'_, Mr>, instance_id: String, info: serde
         let on_mr = if provider == "modrinth" { Some((project_id.clone(), update_id.clone())) } else { on_mr };
         if let Some((project_id, update_id)) = on_mr {
             let project_type = match kind.as_str() { "resourcepacks" => "resourcepack", "shaderpacks" => "shader", _ => "mod" };
-            let req = prism::modrinth::InstallRequest { project_id, project_type: project_type.into(), version_id: Some(update_id), loader_override: None, force: false };
+            let req = prism::modrinth::InstallRequest { project_id, project_type: project_type.into(), version_id: Some(update_id), loader_override: None, force: false, dry: false };
             // Everything else in the pack too, so libraries it already has (Iris for Colorwheel) aren't added again.
             let mut existing = mr.installed(&game, &datadir::root().join("hashes"))?;
             existing.retain(|i| i.file_name != file_name && i.project_id != req.project_id);
@@ -2433,7 +2463,7 @@ pub fn run() {
             sandboxed, set_autostart, devmode::dev_unlock, devmode::dev_state, devmode::dev_set, devmode::dev_lock, devmode::dev_test_send, bridge::control_reply, mcp::ai_connect, mcp::ai_hookup_line, selfupdate::self_update_check, selfupdate::self_update_install, selfupdate::self_update_queued, selfupdate::startup_update, selfupdate::startup_done, selfupdate::whats_new, sound::jingle_preview, cues::cue_preview, sfx::ui_sfx, music::music_track, music::music_files, social::social_use, social::social_status, social::social_friends, social::social_conversations, social::social_history, social::social_send, social::social_request, social::social_invite, social::social_answer_invite, social::social_presence, datadir::data_dir_get, datadir::data_dir_set,
             list_instances, instance_icon, set_instance_icon, list_content, watch::watch_content, content_icons, set_enabled, delete_content,
             list_worlds, list_screenshots, list_logs, read_log, reveal, launch, needed_by,
-            mr_search, mr_tags, mr_project, mr_versions, active_account, mr_user, mr_org, resolve_url, mr_members, mr_installed, cf_installed, mr_install, import_pack, open_prism, prism_installed, prism_download,
+            mr_search, mr_tags, mr_project, mr_versions, active_account, mr_user, mr_org, resolve_url, mr_members, mr_installed, cf_installed, mr_install, install_check, import_pack, open_prism, prism_installed, prism_download,
             detect_launchers, sync_sources, sync_profile, profile_options, set_profile_options, java_installs, java_at, java_download, duplicate_mods, ignore_duplicates, instances_dir_get, instances_dir_set, clone_instance,
             delete_instance, prism_defaults, set_prism_defaults, prism_running, system_memory_mb, get_settings, get_favorites, set_favorites,
             set_settings, set_cf_key, has_cf_key, mr_dependencies, cf_relations, cross_site, mr_token_set, mr_account, mr_follows, mr_follow, mr_notifications, mr_notifications_read, cfaccount::cf_account, cfaccount::cf_signin, cfaccount::cf_signout, cfaccount::cf_comments, cfaccount::cf_comment_post, cfaccount::cf_favorites, cfaccount::cf_favorite, cfaccount::cf_notifications, cfaccount::cf_notifications_read, list_accounts, switch_account, logout_account,

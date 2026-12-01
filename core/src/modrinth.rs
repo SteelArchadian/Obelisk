@@ -15,7 +15,12 @@ const USER_AGENT: &str = "Obelisk/0.1 (Prism Launcher front end)";
 
 pub struct Client {
     agent: ureq::Agent,
+    /// Recent API answers: Browse checks every result it shows, and those share projects and libraries.
+    cache: Arc<std::sync::Mutex<HashMap<String, (std::time::Instant, Value)>>>,
 }
+
+/// How long an API answer is reused; a new release on Modrinth shows up after at most this long.
+const CACHE_FOR: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[derive(Deserialize, Debug, Clone, Default)]
 #[serde(rename_all = "camelCase")]
@@ -183,6 +188,7 @@ impl Client {
         let tls = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
         Ok(Client {
             agent: ureq::AgentBuilder::new().user_agent(USER_AGENT).tls_connector(Arc::new(tls)).build(),
+            cache: Default::default(),
         })
     }
 
@@ -191,10 +197,22 @@ impl Client {
     }
 
     fn get_at(&self, base: &str, path: &str) -> Result<Value, String> {
+        let url = format!("{base}{path}");
+        if let Some((at, v)) = self.cache.lock().ok().and_then(|c| c.get(&url).cloned()) {
+            if at.elapsed() < CACHE_FOR { return Ok(v) }
+        }
         let mut wait = 400;
         for attempt in 1.. {
-            match self.agent.get(&format!("{base}{path}")).call() {
-                Ok(r) => return r.into_json().map_err(|e| e.to_string()),
+            match self.agent.get(&url).call() {
+                Ok(r) => {
+                    let v: Value = r.into_json().map_err(|e| e.to_string())?;
+                    if let Ok(mut c) = self.cache.lock() {
+                        if c.len() > 4000 { c.retain(|_, (at, _)| at.elapsed() < CACHE_FOR) }
+                        if c.len() > 4000 { c.clear() }
+                        c.insert(url, (std::time::Instant::now(), v.clone()));
+                    }
+                    return Ok(v);
+                }
                 Err(e) if attempt < 3 && passing(&e) => { std::thread::sleep(std::time::Duration::from_millis(wait)); wait *= 3; }
                 Err(e) => return Err(format!("Modrinth: {e}")),
             }
@@ -411,10 +429,10 @@ impl Client {
         let folder = folder_for(&req.project_type).ok_or_else(|| format!("can't install {} into an instance yet", req.project_type))?;
         // Only jars in mods/ answer to the loader; resource packs, shaders and data packs aren't checked.
         let checking = folder == "mods";
-        let pack = crate::fit::pack(&game.join("mods"), loader, &crate::loader_version_of(game), mc);
+        let pack = if req.dry { crate::fit::pack_cached } else { crate::fit::pack }(&game.join("mods"), loader, &crate::loader_version_of(game), mc);
         let by_project: HashMap<&str, &Installed> = existing.iter().map(|i| (i.project_id.as_str(), i)).collect();
         let ids_of = |i: Option<&Installed>| i.map(|i| crate::dupes::own_ids(&game.join(&i.kind).join(&i.file_name))).unwrap_or_default();
-        let ctx = Ctx { project_type: &req.project_type, loader: &use_loader, mc, pack: &pack, checking, game };
+        let ctx = Ctx { project_type: &req.project_type, loader: &use_loader, mc, pack: &pack, checking, game, dry: req.dry };
         // A dependency is looked up as its own kind: a resource pack can need a mod (Hyper Punchy needs Punchy!).
         let mod_ctx = Ctx { project_type: "mod", checking: true, ..ctx };
 
@@ -507,6 +525,9 @@ impl Client {
             level = next;
             depth += 1;
         }
+        if req.dry {
+            return Ok(plan.into_iter().map(|p| p.name).collect());
+        }
         if !soft.is_empty() && !req.force {
             soft.sort();
             soft.dedup();
@@ -590,8 +611,15 @@ impl Client {
             if file.filename.contains(['/', '\\']) || file.filename.contains("..") {
                 return Err("bad file name from Modrinth".into());
             }
-            let bytes = self.fetch_verified(&file)?;
-            let meta = if ctx.checking { crate::fit::read_bundle(&bytes) } else { None };
+            let (bytes, meta) = match (ctx.dry, ctx.checking) {
+                (true, true) => (Vec::new(), crate::rangejar::meta(&self.agent, &file.url)?),
+                (true, false) => (Vec::new(), None),
+                (false, _) => {
+                    let bytes = self.fetch_verified(&file)?;
+                    let meta = if ctx.checking { crate::fit::read_bundle(&bytes) } else { None };
+                    (bytes, meta)
+                }
+            };
             let refused = meta.as_ref().and_then(|m| crate::fit::check(m, ctx.pack, &replacing).into_iter()
                 .find(|p| matches!(p, Problem::Unloadable(_)) && !(mc_waived && is_mc(p))));
             match refused {
@@ -653,6 +681,7 @@ struct Ctx<'a> {
     pack: &'a crate::fit::Pack,
     checking: bool,
     game: &'a Path,
+    dry: bool,
 }
 
 struct Pick {
@@ -695,6 +724,10 @@ pub struct InstallRequest {
     /// The player said yes to the warnings (a mod that says it breaks with one in the pack).
     #[serde(default)]
     pub force: bool,
+    /// Only check: everything an install would decide (versions, jars' needs, dependencies), nothing written.
+    /// Jars are read by ranges, not downloaded. `Ok` = it would install (warnings that need a yes count as fine).
+    #[serde(default)]
+    pub dry: bool,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq)]

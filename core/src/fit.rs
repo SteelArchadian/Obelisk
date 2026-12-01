@@ -125,15 +125,23 @@ pub fn read_file(jar: &Path) -> Option<Meta> {
 
 /// Like `read`, with the mods the jar bundles inside it (META-INF/jarjar) counted as its own.
 pub fn read_bundle(bytes: &[u8]) -> Option<Meta> {
-    let mut meta = read(std::io::Cursor::new(bytes))?;
+    read_bundle_from(&mut std::io::Cursor::new(bytes))
+}
+
+/// `read_bundle` over any seekable reader (a remote jar read by ranges, see rangejar.rs).
+pub fn read_bundle_from<R: Read + Seek>(r: &mut R) -> Option<Meta> {
+    r.rewind().ok()?;
+    let mut meta = read(&mut *r)?;
     let mut all = HashMap::new();
-    collect(std::io::Cursor::new(bytes), &mut all, 0);
+    r.rewind().ok()?;
+    collect(&mut *r, &mut all, 0);
     for (id, v) in all {
         if !meta.mods.iter().any(|(i, _)| *i == id) { meta.mods.push((id, v)) }
     }
     // A bundled jar's own NeoForge or Minecraft requirement stops the game just the same (Forgified Fabric API 2.3.6
     // needs NeoForge 21.1.262 only in its inner jars).
-    if let Ok(mut zip) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) {
+    if r.rewind().is_err() { return Some(meta) }
+    if let Ok(mut zip) = zip::ZipArchive::new(&mut *r) {
         let nested: Vec<String> = zip.file_names()
             .filter(|n| (n.starts_with("META-INF/jarjar/") || n.starts_with("META-INF/jars/")) && n.ends_with(".jar"))
             .map(str::to_string).collect();
@@ -148,6 +156,23 @@ pub fn read_bundle(bytes: &[u8]) -> Option<Meta> {
         }
     }
     Some(meta)
+}
+
+/// `pack` reused while the mods folder is unchanged (its modified time moves on every add, delete or rename), for the
+/// install checks Browse runs on each result; a real install always reads the folder fresh.
+pub fn pack_cached(mods_dir: &Path, loader: &str, loader_version: &str, minecraft: &str) -> Pack {
+    use std::sync::{Mutex, OnceLock};
+    type Key = (std::path::PathBuf, Option<std::time::SystemTime>, String, String, String);
+    static CACHE: OnceLock<Mutex<Option<(Key, std::time::Instant, Pack)>>> = OnceLock::new();
+    let stamp = std::fs::metadata(mods_dir).and_then(|m| m.modified()).ok();
+    let key: Key = (mods_dir.to_path_buf(), stamp, loader.into(), loader_version.into(), minecraft.into());
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((k, at, p)) = cache.lock().ok().as_deref().and_then(|c| c.as_ref()) {
+        if *k == key && stamp.is_some() && at.elapsed() < std::time::Duration::from_secs(600) { return p.clone() }
+    }
+    let p = pack(mods_dir, loader, loader_version, minecraft);
+    if let Ok(mut c) = cache.lock() { *c = Some((key, std::time::Instant::now(), p.clone())) }
+    p
 }
 
 /// Every mod id in the pack's enabled jars (bundled ones too), with versions, plus Minecraft and the loader.
@@ -448,8 +473,19 @@ version=\"0.116.15\"
 ").unwrap();
         z.start_file("META-INF/jarjar/fabric-loot-api-v3.jar", zip::write::SimpleFileOptions::default()).unwrap();
         z.write_all(&inner).unwrap();
-        let ffapi = read_bundle(&z.finish().unwrap().into_inner()).unwrap();
+        let bytes = z.finish().unwrap().into_inner();
+        let ffapi = read_bundle(&bytes).unwrap();
         assert!(matches!(check(&ffapi, &pack, &[]).as_slice(), [Problem::Unloadable(_)]));
+        // 2c'. The same jar read a few bytes at a time and seeked around, as the remote range reader does: same answer.
+        struct Dribble(std::io::Cursor<Vec<u8>>);
+        impl std::io::Read for Dribble { fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> { let n = b.len().min(7); self.0.read(&mut b[..n]) } }
+        impl std::io::Seek for Dribble { fn seek(&mut self, p: std::io::SeekFrom) -> std::io::Result<u64> { self.0.seek(p) } }
+        let mut d = Dribble(std::io::Cursor::new(bytes));
+        d.0.set_position(1234 % d.0.get_ref().len() as u64);
+        let ranged = read_bundle_from(&mut d).unwrap();
+        assert_eq!(ranged.mods, ffapi.mods);
+        assert_eq!(ranged.deps.len(), ffapi.deps.len());
+        assert!(matches!(check(&ranged, &pack, &[]).as_slice(), [Problem::Unloadable(_)]));
         // 2d. A version that doesn't start with a digit (Grand Teleport 1.0.1's "neoforge-1.0.1").
         let gt = read(std::io::Cursor::new(jar(&[("META-INF/neoforge.mods.toml", "modLoader=\"javafml\"
 [[mods]]

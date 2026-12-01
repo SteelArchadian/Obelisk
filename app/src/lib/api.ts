@@ -78,6 +78,9 @@ export const api = {
   cfInstalled: (instanceId: string) => invoke<Installed[]>("cf_installed", { instanceId }),
   install: (instanceId: string, req: { projectId: string; projectType: string; versionId?: string; loaderOverride?: string; force?: boolean }, world?: string) =>
     invoke<string[]>("mr_install", { instanceId, req, world }),
+  /** null = it would install; a reason = it won't load; throws when the check itself failed (network). */
+  installCheck: (instanceId: string, projectId: string, projectType: string, loaderOverride?: string) =>
+    invoke<string | null>("install_check", { instanceId, projectId, projectType, loaderOverride }),
   worlds: (instanceId: string) => invoke<World[]>("list_worlds", { instanceId }),
   user: (name: string) => invoke<{ user: any; projects: any[] }>("mr_user", { name }),
   members: (id: string) => invoke<any[]>("mr_members", { id }),

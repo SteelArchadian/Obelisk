@@ -3,6 +3,7 @@
 
 pub mod jcmd;
 pub mod goodshot;
+pub mod benchwait;
 pub mod configs;
 pub mod crash;
 pub mod devreport;
@@ -35,6 +36,7 @@ pub mod work;
 pub mod testworld;
 pub mod crosssite;
 pub mod cfsite;
+pub mod rangejar;
 
 use serde::Serialize;
 use std::collections::HashMap;

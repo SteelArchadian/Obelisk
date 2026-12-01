@@ -127,6 +127,37 @@ pub(crate) fn scenario(args: &Value, job: u32, dir: &Path, started: u64) -> Resu
 
 /// The ready-made tests behind game_test's preset: "basic" (does it run: visit 4 nearby structures, 10 s each)
 /// and "stress" (tests: chests, mobs, hop, flyover; default all).
+/// The steps that make a world fit for photos (see control.rs photo world): frozen time (morning: sun in the east,
+/// shadows fall west; noon: short shadows under things; afternoon/evening: sun in the west, shadows fall east),
+/// clear frozen weather, no spawning, no hostiles nearby, and a player nothing can kill.
+pub(crate) fn photo_setup(time: Option<&Value>, spawning: bool, protect: bool) -> Result<Vec<Value>, String> {
+    let ticks = match time {
+        None | Some(Value::Null) => Some(6000),
+        Some(Value::Number(n)) => Some(n.as_i64().ok_or("time: whole ticks 0-24000")?.rem_euclid(24000)),
+        Some(Value::String(s)) => match s.as_str() {
+            "morning" => Some(2000), "noon" | "day" => Some(6000), "afternoon" => Some(9000), "evening" | "sunset" => Some(11800),
+            "night" | "midnight" => Some(18000), "cycle" => None,
+            _ => return Err(format!("time {s:?}: morning, noon, afternoon, evening, night, ticks or cycle")),
+        },
+        Some(v) => return Err(format!("time {v}: morning, noon, afternoon, evening, night, ticks or cycle")),
+    };
+    let mut c: Vec<String> = Vec::new();
+    if let Some(t) = ticks { c.push("gamerule doDaylightCycle false".into()); c.push(format!("time set {t}")) }
+    c.push("gamerule doWeatherCycle false".into());
+    c.push("weather clear".into());
+    if !spawning { for r in ["doMobSpawning", "doPatrolSpawning", "doTraderSpawning", "doInsomnia"] { c.push(format!("gamerule {r} false")) } }
+    if protect {
+        for e in ["resistance infinite 255", "water_breathing infinite 0", "fire_resistance infinite 0", "saturation infinite 255"] {
+            c.push(format!("effect give @s minecraft:{e} true"));
+        }
+    }
+    // Night shots are still lit enough to judge.
+    if ticks.is_some_and(|t| (13000..23000).contains(&t)) { c.push("effect give @s minecraft:night_vision infinite 0 true".into()) }
+    let mut steps: Vec<Value> = c.into_iter().map(|x| json!({ "cmd": x })).collect();
+    if !spawning { steps.push(json!({ "clear_hostiles": 96 })) }
+    Ok(steps)
+}
+
 pub(crate) fn preset(name: &str, tests: &[String]) -> Result<Vec<Value>, String> {
     let locate = json!({ "locate": ["#minecraft:village", "minecraft:pillager_outpost", "#minecraft:ruined_portal", "minecraft:desert_pyramid",
         "minecraft:jungle_pyramid", "minecraft:igloo", "minecraft:shipwreck", "minecraft:swamp_hut", "minecraft:trail_ruins"] });
@@ -169,8 +200,21 @@ impl Game<'_> {
     fn ground(&self, x: f64, z: f64) -> Result<f64, String> {
         self.ask(json!({ "op": "ground", "x": x.floor() as i64, "z": z.floor() as i64 }))?["y"].as_f64().ok_or("no ground height".into())
     }
+    /// A query that has the player: waits (up to 30 s) while the game is too busy to answer (render thread stalled by a
+    /// GC pause, mod GUI start-up or shader builds) or the player is briefly gone, instead of failing the scenario.
+    fn player_query(&self) -> Result<Value, String> {
+        let t0 = std::time::Instant::now();
+        loop {
+            let q = self.query()?;
+            if q["player"]["x"].is_f64() { return Ok(q) }
+            if t0.elapsed().as_secs() >= 30 {
+                return Err(if q["busy"] == true { "the game stayed too busy to answer for 30 s (render thread stalled)".into() } else { "no player in the world (waited 30 s)".into() })
+            }
+            (self.pause)(1.0)?;
+        }
+    }
     fn pos(&self) -> Result<(f64, f64, f64), String> {
-        let q = self.query()?;
+        let q = self.player_query()?;
         let p = &q["player"];
         Ok((p["x"].as_f64().ok_or("no player in the world")?, p["y"].as_f64().unwrap_or(100.0), p["z"].as_f64().unwrap_or(0.0)))
     }
@@ -269,8 +313,36 @@ impl Game<'_> {
         if let Some(v) = step.get("summon") {
             return self.summon(v);
         }
+        if let Some(v) = step.get("camera") {
+            // The view every later shot, punch and record uses: "first" | "back" (behind the player) | "front" (facing it).
+            // Held through the run (pack mods that flip it are put back before each shot); shot results report it as view.
+            let view = v.as_str().or_else(|| v.get("view").and_then(|x| x.as_str())).unwrap_or("first");
+            if !matches!(view, "first" | "back" | "front") { return Err(format!("camera view \"{view}\": use first, back or front")); }
+            self.ask(json!({ "op": "camera", "view": view }))?;
+            return Ok(json!({ "view": view }));
+        }
         if let Some(v) = step.get("track") {
             return self.track(v);
+        }
+        if let Some(r) = step.get("clear_hostiles") {
+            return self.ask(json!({ "op": "clear_hostiles", "radius": r.as_f64().unwrap_or(96.0).clamp(8.0, 256.0) }));
+        }
+        if let Some(v) = step.get("frame") {
+            return self.frame(v);
+        }
+        if let Some(v) = step.get("look_at") {
+            // Turn the camera to a point, a block or a mob ("zombie" = the nearest zombie, "last" = the newest summon).
+            let mut r = match v {
+                Value::Array(a) if a.len() == 3 => json!({ "at": a }),
+                Value::String(s) if s == "last" => json!({ "tag": "obt_target" }),
+                Value::String(s) => json!({ "mob": s }),
+                Value::Object(m) => Value::Object(m.clone()),
+                _ => return Err("look_at: [x,y,z], a mob id, \"last\", or {pos|at|mob|tag|uuid}".into()),
+            };
+            r["op"] = json!("aim");
+            let out = self.ask(r)?;
+            if let Some(e) = out.get("error").and_then(|e| e.as_str()) { return Err(format!("look_at: {e}")) }
+            return Ok(out);
         }
         // Player actions, done the way the game does them for a real player (the harness's Actor).
         for op in ["where", "around", "aim", "hit", "break", "place", "replace", "use", "hold", "key", "walk"] {
@@ -331,10 +403,45 @@ impl Game<'_> {
                 Ok(out)
             });
         }
+        if let Some(v) = step.get("shots") {
+            // A fixed multi-angle look-check (user 11-29: "correct angle, multiple shots"): the camera at set poses round
+            // one subject, a labelled shot at each. Same args = same pictures every run, so before/after compare.
+            let at = v.get("at").and_then(nums).filter(|a| a.len() == 3).ok_or("shots needs at: [x,y,z] (the subject's feet)")?;
+            let dist = v["dist"].as_f64().unwrap_or(6.0).clamp(1.5, 48.0);
+            let label = v["label"].as_str().unwrap_or("subject");
+            let base = match v["front"].as_str().unwrap_or("s") { "s" => 0.0, "w" => 90.0, "n" => 180.0, "e" => -90.0,
+                f => return Err(format!("shots front {f:?}: s, n, e or w (the side the front shot looks from)")) };
+            let poses: Vec<String> = match v.get("poses").and_then(|p| p.as_array()) {
+                Some(a) => a.iter().filter_map(|p| p.as_str().map(String::from)).collect(),
+                None => ["front", "left45", "right45", "top", "close"].map(String::from).to_vec(),
+            };
+            let mut out = Vec::new();
+            for p in &poses {
+                let (d, ang, up): (f64, f64, f64) = match p.as_str() {
+                    "front" => (dist, base, 0.5), "left45" => (dist, base + 45.0, 0.5), "right45" => (dist, base - 45.0, 0.5),
+                    "left" => (dist, base + 90.0, 0.5), "right" => (dist, base - 90.0, 0.5), "back" => (dist, base + 180.0, 0.5),
+                    "top" => (0.6, base, dist + 2.0), "close" => ((dist / 2.5).max(1.5), base, 0.3),
+                    _ => return Err(format!("shots pose {p:?}: front, left45, right45, left, right, back, top, close")),
+                };
+                let r = ang.to_radians();
+                let (px, py, pz) = (at[0] - r.sin() * d, at[1] + up, at[2] + r.cos() * d);
+                let (dx, dy, dz) = (at[0] - px, at[1] + 0.9 - (py + 1.62), at[2] - pz);
+                let yaw = (-dx).atan2(dz).to_degrees();
+                let pitch = (-dy.atan2(dx.hypot(dz)).to_degrees()).clamp(-90.0, 90.0);
+                let round = |x: f64| (x * 100.0).round() / 100.0;
+                self.step(&json!({ "tp": [round(px), round(py), round(pz), round(yaw), round(pitch)] }), last, found)?;
+                (self.pause)(v["wait"].as_f64().unwrap_or(1.0).clamp(0.0, 10.0))?;
+                let name = format!("{label}-{p}");
+                // The top pose looks straight down at the subject on purpose.
+                let o = json!({ "name": name, "allowPitch": p == "top", "hud": v["hud"] == true });
+                out.push(json!({ "pose": p, "shot": self.shot_with(&name, &o)? }));
+            }
+            return Ok(json!({ "shots": out }));
+        }
         if let Some(v) = step.get("shot") {
             return self.shot_with(v.as_str().or_else(|| v["name"].as_str()).unwrap_or("shot"), if v.is_object() { v } else { &Value::Null });
         }
-        Err(format!("unknown step {step}: use cmd, tp, wait, wait_chunks, fly, sample, query, assert, locate, visit, hop, flyover, mobs, chests, summon, track, punch, shot, record, settle, where, around, aim, hit, break, place, replace, use, hold, key or walk"))
+        Err(format!("unknown step {step}: use cmd, tp, wait, wait_chunks, fly, sample, query, assert, locate, visit, hop, flyover, mobs, chests, summon, camera, track, frame, look_at, punch, shot, record, settle, where, around, aim, hit, break, place, replace, use, hold, key or walk"))
     }
 
     /// A screenshot named for this run and the label, so the same label can be compared across runs. The HUD and hand
@@ -365,9 +472,11 @@ impl Game<'_> {
         let max = o["ready"].as_f64().unwrap_or(20.0).clamp(0.0, 120.0);
         let t0 = Instant::now();
         let mut not_ready: Option<String>;
+        let mut last_q;
         loop {
             let mut q = self.query()?;
             if hud { q["screen"] = Value::Null }
+            last_q = q.clone();
             match obelisk_core::goodshot::not_ready(&q) {
                 None => { not_ready = None; break }
                 Some(w) => {
@@ -389,6 +498,8 @@ impl Game<'_> {
             }
         }
         let need_target = o["expect"]["target"] == true;
+        // Where the camera is: a dead or drowning player, or a camera on the floor or sky, is wrong before any picture.
+        let view = obelisk_core::goodshot::bad_view(&last_q, o["allowPitch"] == true || need_target);
         let min_fill = o["minFill"].as_f64().map(|f| f.clamp(0.0, 1.0));
         let tries = o["tries"].as_u64().unwrap_or(3).clamp(1, 10);
 
@@ -398,11 +509,12 @@ impl Game<'_> {
             let mut r = grab()?;
             let file = r["file"].as_str().map(std::path::PathBuf::from).ok_or("the game didn't say where the screenshot went")?;
             let v = obelisk_core::goodshot::judge_file(&file, min_fill, 4.0)?;
-            let why = if !v.ok { v.why.clone() }
+            let why = if let Some(w) = &view { w.clone() }
+                else if !v.ok { v.why.clone() }
                 else if let Some(w) = &need_block { w.clone() }
                 else if need_target && r["frame"]["inFrame"] != true { "the tracked target is not in frame".into() }
                 else { String::new() };
-            if why.is_empty() || i == tries {
+            if why.is_empty() || i == tries || view.is_some() {
                 let ok = why.is_empty();
                 let mut g = json!({ "ok": ok, "tries": i, "frame": v.json() });
                 if !ok { g["why"] = json!(why) }
@@ -431,14 +543,22 @@ impl Game<'_> {
         if !mob.chars().all(|c| c.is_ascii_alphanumeric() || "_:.-/".contains(c)) { return Err("summon: a mob id like zombie or minecraft:warden".into()) }
         let mob = if mob.contains(':') { mob.to_string() } else { format!("minecraft:{mob}") };
         let dist = v["distance"].as_f64().unwrap_or(3.0).clamp(1.0, 32.0);
-        let q = self.query()?;
+        let q = self.player_query()?;
         let p = &q["player"];
         let (x, y, z) = (p["x"].as_f64().ok_or("no player in the world")?, p["y"].as_f64().unwrap_or(0.0), p["z"].as_f64().unwrap_or(0.0));
         let yaw = p["yaw"].as_f64().unwrap_or(0.0).to_radians();
         let (mx, mz) = (x - yaw.sin() * dist, z + yaw.cos() * dist);
         // The newest summon carries the tag the camera tracks.
         self.cmd("tag @e[tag=obt_target] remove obt_target".into())?;
-        let mut nbt = vec!["PersistenceRequired:1b".to_string(), "Tags:[\"obt_target\"]".to_string()];
+        // obt_nofire: the harness keeps it from catching fire (undead at noon) unless burn: true.
+        let tags = if v["burn"] == true { "Tags:[\"obt_target\"]" } else { "Tags:[\"obt_target\",\"obt_nofire\"]" };
+        let mut nbt = vec!["PersistenceRequired:1b".to_string(), tags.to_string()];
+        // It faces the player (its face, not its back, in the photo) unless the caller sets Rotation.
+        let user_nbt = v["nbt"].as_str().unwrap_or("");
+        if !user_nbt.contains("Rotation") {
+            let face = (p["yaw"].as_f64().unwrap_or(0.0) + 180.0).rem_euclid(360.0);
+            nbt.push(format!("Rotation:[{face:.1}f,0f]"));
+        }
         if !v["ai"].as_bool().unwrap_or(false) { nbt.push("NoAI:1b".into()) }
         // Punches don't push it out of frame unless asked.
         if !v["knockback"].as_bool().unwrap_or(false) { nbt.push("attributes:[{id:\"minecraft:generic.knockback_resistance\",base:1.0d}]".into()) }
@@ -449,6 +569,14 @@ impl Game<'_> {
         self.cmd(format!("tp @s {x:.2} {y:.2} {z:.2} facing entity @e[type={mob},limit=1,sort=nearest] eyes"))?;
         (self.pause)(0.25)?;
         let mut r = json!({ "summoned": mob, "at": [mx, y, mz], "output": out["output"] });
+        // Framed by default: the camera moves so the whole mob fills about half the picture, from the front, a
+        // little above. frame: false keeps the player where they are; frame: {angle, fill, elevation} tunes it.
+        if v["frame"] != false && v.get("distance").is_none() {
+            let mut f = if v["frame"].is_object() { v["frame"].clone() } else { json!({}) };
+            f["tag"] = json!("obt_target");
+            if f.get("fill").is_none() { f["fill"] = json!(0.5) }
+            r["framed"] = self.frame(&f).unwrap_or_else(|e| json!({ "error": e }));
+        }
         // The camera stays on it from now on (until another summon or a track step), so shots show it.
         if v["track"].as_bool() != Some(false) {
             let mut t = json!({ "op": "track", "tag": "obt_target" });
@@ -456,6 +584,35 @@ impl Game<'_> {
             r["tracking"] = self.ask(t).unwrap_or_else(|e| json!({ "error": e }));
         }
         Ok(r)
+    }
+
+    /// Stand where the subject photographs well: all of it in view, filling `fill` of the picture (default 0.6),
+    /// from `angle` (front | back | left | right | three-quarter | degrees | keep), `elevation` degrees above (12).
+    /// Subject: a mob id, "last", [x,y,z] (that block and everything built on it: a tree, a house), or
+    /// {mob|tag|uuid|pos|box}. The camera then stays on it (track) until another camera step.
+    fn frame(&self, v: &Value) -> Result<Value, String> {
+        let mut r = match v {
+            Value::Array(a) if a.len() == 3 => json!({ "pos": a }),
+            Value::String(s) if s == "last" => json!({ "tag": "obt_target" }),
+            Value::String(s) => json!({ "mob": s }),
+            Value::Object(m) => Value::Object(m.clone()),
+            _ => return Err("frame: a mob id, \"last\", [x,y,z] or {mob|tag|uuid|pos|box, angle, fill, elevation, distance}".into()),
+        };
+        if let Some(a) = r.get("angle").and_then(|a| a.as_f64()) { r["angle"] = json!(a.to_string()) }
+        r["op"] = json!("compose");
+        let f = self.ask(r.clone())?;
+        if let Some(e) = f.get("error").and_then(|e| e.as_str()) { return Err(format!("frame: {e}")) }
+        let st = f["stand"].as_array().filter(|a| a.len() == 3).ok_or("frame: the harness gave no spot")?;
+        let (x, y, z) = (st[0].as_f64().unwrap_or(0.0), st[1].as_f64().unwrap_or(0.0), st[2].as_f64().unwrap_or(0.0));
+        self.cmd(format!("tp @s {x:.2} {y:.2} {z:.2} {:.1} {:.1}", f["yaw"].as_f64().unwrap_or(0.0), f["pitch"].as_f64().unwrap_or(0.0)))?;
+        (self.pause)(0.4)?;
+        // Stay on it: a mob by its id or tag, a block subject by the middle of its box.
+        let mut t = json!({ "op": "track" });
+        if let Some(k) = ["tag", "uuid", "mob"].into_iter().find(|k| r.get(*k).is_some()) { t[k] = r[k].clone() }
+        else { t["pos"] = f["center"].clone() }
+        let mut out = f.clone();
+        out["tracking"] = self.ask(t).unwrap_or_else(|e| json!({ "error": e }));
+        Ok(out)
     }
 
     /// Keep the camera on a target: "last" (the newest summon), false (stop), or {mob|tag|uuid|pos, follow, anchor, height}.
