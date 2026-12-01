@@ -419,6 +419,14 @@ impl Game<'_> {
             };
             // Side poses stand so the eye is level with the middle of a tall subject (never below 0.5 up).
             let hy = (height / 2.0 - 1.62).max(0.5);
+            // Hover (creative): the harness's compose switches flying on, so raised poses don't fall out of the
+            // shot during the wait (job 4689: the top pose dropped to the grass in front of the log).
+            let bx = json!([at[0] - 0.5, at[1], at[2] - 0.5, at[0] + 0.5, at[1] + height, at[2] + 0.5]);
+            let hover = self.ask(json!({ "op": "compose", "box": bx, "distance": dist }));
+            let hover_warn = match &hover {
+                Err(e) => Some(format!("camera may drop between poses: hover not set ({e})")),
+                Ok(f) => f.get("error").and_then(|e| e.as_str()).map(|e| format!("camera may drop between poses: hover not set ({e})")),
+            };
             let mut out = Vec::new();
             for p in &poses {
                 let (d, ang, up): (f64, f64, f64) = match p.as_str() {
@@ -442,7 +450,9 @@ impl Game<'_> {
                 let o = json!({ "name": name, "allowPitch": p == "top", "hud": v["hud"] == true });
                 out.push(json!({ "pose": p, "shot": self.shot_with(&name, &o)? }));
             }
-            return Ok(json!({ "shots": out }));
+            let mut res = json!({ "shots": out });
+            if let Some(w) = hover_warn { res["warning"] = json!(w) }
+            return Ok(res);
         }
         if let Some(v) = step.get("shot") {
             return self.shot_with(v.as_str().or_else(|| v["name"].as_str()).unwrap_or("shot"), if v.is_object() { v } else { &Value::Null });

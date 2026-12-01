@@ -13,3 +13,7 @@ release/latest.json
 release/[0-9]*/
 assets/chatgpt-ui/
 tools/themes/birch/inbox/
+
+# local backup copies
+*.bak-*
+*.bak
