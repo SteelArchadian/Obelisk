@@ -409,23 +409,29 @@ impl Game<'_> {
             let at = v.get("at").and_then(nums).filter(|a| a.len() == 3).ok_or("shots needs at: [x,y,z] (the subject's feet)")?;
             let dist = v["dist"].as_f64().unwrap_or(6.0).clamp(1.5, 48.0);
             let label = v["label"].as_str().unwrap_or("subject");
+            // Subject height in blocks (default a mob's 1.8): every pose aims at its middle, and the top pose rises over it.
+            let height = v["height"].as_f64().unwrap_or(1.8).clamp(0.2, 64.0);
             let base = match v["front"].as_str().unwrap_or("s") { "s" => 0.0, "w" => 90.0, "n" => 180.0, "e" => -90.0,
                 f => return Err(format!("shots front {f:?}: s, n, e or w (the side the front shot looks from)")) };
             let poses: Vec<String> = match v.get("poses").and_then(|p| p.as_array()) {
                 Some(a) => a.iter().filter_map(|p| p.as_str().map(String::from)).collect(),
                 None => ["front", "left45", "right45", "top", "close"].map(String::from).to_vec(),
             };
+            // Side poses stand so the eye is level with the middle of a tall subject (never below 0.5 up).
+            let hy = (height / 2.0 - 1.62).max(0.5);
             let mut out = Vec::new();
             for p in &poses {
                 let (d, ang, up): (f64, f64, f64) = match p.as_str() {
-                    "front" => (dist, base, 0.5), "left45" => (dist, base + 45.0, 0.5), "right45" => (dist, base - 45.0, 0.5),
-                    "left" => (dist, base + 90.0, 0.5), "right" => (dist, base - 90.0, 0.5), "back" => (dist, base + 180.0, 0.5),
-                    "top" => (0.6, base, dist + 2.0), "close" => ((dist / 2.5).max(1.5), base, 0.3),
+                    "front" => (dist, base, hy), "left45" => (dist, base + 45.0, hy), "right45" => (dist, base - 45.0, hy),
+                    "left" => (dist, base + 90.0, hy), "right" => (dist, base - 90.0, hy), "back" => (dist, base + 180.0, hy),
+                    // Top: high and a little to the front (about 70 degrees down), so the subject's top and front both
+                    // show and it sits mid-picture; straight down from 0.6 blocks off framed mostly grass (job 4688).
+                    "top" => (dist * 0.35, base, height + dist * 0.8 - 1.62), "close" => ((dist / 2.5).max(1.5), base, 0.3),
                     _ => return Err(format!("shots pose {p:?}: front, left45, right45, left, right, back, top, close")),
                 };
                 let r = ang.to_radians();
                 let (px, py, pz) = (at[0] - r.sin() * d, at[1] + up, at[2] + r.cos() * d);
-                let (dx, dy, dz) = (at[0] - px, at[1] + 0.9 - (py + 1.62), at[2] - pz);
+                let (dx, dy, dz) = (at[0] - px, at[1] + height / 2.0 - (py + 1.62), at[2] - pz);
                 let yaw = (-dx).atan2(dz).to_degrees();
                 let pitch = (-dy.atan2(dx.hypot(dz)).to_degrees()).clamp(-90.0, 90.0);
                 let round = |x: f64| (x * 100.0).round() / 100.0;

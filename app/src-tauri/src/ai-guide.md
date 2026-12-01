@@ -72,8 +72,9 @@ Steps, in order, as granular as you need:
   {key: {list: true}} lists bindings. {walk: [x,z]} | {walk: {to, sprint, seconds}}: walks there with the movement
   keys, jumping steps. Out of reach = error with the distance: tp or walk closer. Each action under 25 s.
   While an action steers, the camera tracker lets go. Raw keys, GUI clicks and menus: use the bridge step.
-- {shots: {at: [x,y,z], dist: 6, front: "s"|"n"|"e"|"w", poses: [front, left45, right45, top, close], label}}: a fixed
-  look-check: the camera at each pose round the subject's feet (also left, right, back), a shot <label>-<pose> at each.
+- {shots: {at: [x,y,z], dist: 6, height: 1.8, front: "s"|"n"|"e"|"w", poses: [front, left45, right45, top, close],
+  label}}: a fixed look-check: the camera at each pose round the subject (at = its feet, height = its size in blocks;
+  every pose aims at its middle; also left, right, back), a shot <label>-<pose> at each.
   Same args give the same pictures every run, so before/after compare. Use it for any looks check (3+ angles).
 - Day unless night is the point: a visual run that sets night (time "night", or a time set command) without
   why_night: "<reason>" gets a warning in its result.
