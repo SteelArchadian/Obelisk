@@ -47,7 +47,8 @@ Steps, in order, as granular as you need:
   degrees above (12). Subject: "zombie" (nearest), "last" (newest summon), [x,y,z] (that block and everything joined
   to it at or above it: a tree, a house; give its bottom block), or {mob|tag|uuid|pos|box: [x1,y1,z1,x2,y2,z2]}.
   Hovers there (creative) and keeps the camera on it. Use this, not tp + raw yaw/pitch, for any photo of a thing.
-- {look_at: [x,y,z] | "zombie" | "last" | {pos|at|mob|tag|uuid}}: turn the camera to it without moving.
+- {look_at: [x,y,z] | "zombie" | "last" | {pos|at|mob|tag|uuid}}: turn the camera to it without moving; it
+  and a tp with yaw/pitch end any tracking.
 - {track: "last" | false | "zombie" | {mob|tag|uuid|pos: [x,y,z], follow: blocks, height, anchor: "eyes"|"center"}}:
   the camera turns to the target every frame (first person or back view), through shots, punches and records; with
   follow the player glides to stay that far away (level with it; height = eye height above its feet). "last" = newest summon.

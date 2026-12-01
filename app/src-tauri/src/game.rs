@@ -226,6 +226,8 @@ impl Game<'_> {
         }
         if let Some(p) = step.get("tp").and_then(nums).filter(|p| p.len() == 3 || p.len() == 5) {
             let look = if p.len() == 5 { format!(" {} {}", p[3], p[4]) } else { String::new() };
+            // A tp that sets the view lets go of any tracked target, or the tracker would turn the camera straight back.
+            if p.len() == 5 { let _ = self.ask(json!({ "op": "track", "off": true })); }
             let r = self.cmd(format!("tp @s {} {} {}{look}", p[0], p[1], p[2]))?;
             (self.pause)(0.25)?; // the client sees the new position a tick later
             return Ok(r);
@@ -340,6 +342,8 @@ impl Game<'_> {
                 _ => return Err("look_at: [x,y,z], a mob id, \"last\", or {pos|at|mob|tag|uuid}".into()),
             };
             r["op"] = json!("aim");
+            // Turning by hand lets go of any tracked target (it would turn the camera straight back).
+            let _ = self.ask(json!({ "op": "track", "off": true }));
             let out = self.ask(r)?;
             if let Some(e) = out.get("error").and_then(|e| e.as_str()) { return Err(format!("look_at: {e}")) }
             return Ok(out);
@@ -625,7 +629,7 @@ impl Game<'_> {
         // Stay on it: a mob by its id or tag, a block subject by the middle of its box.
         let mut t = json!({ "op": "track" });
         if let Some(k) = ["tag", "uuid", "mob"].into_iter().find(|k| r.get(*k).is_some()) { t[k] = r[k].clone() }
-        else { t["pos"] = f["center"].clone() }
+        else { t["pos"] = f["center"].clone(); t["box"] = f["box"].clone() }
         let mut out = f.clone();
         out["tracking"] = self.ask(t).unwrap_or_else(|e| json!({ "error": e }));
         Ok(out)
