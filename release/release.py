@@ -138,6 +138,11 @@ def main():
     if not args or args[0].startswith('--') or not args[0].strip():
         sys.exit('give the release notes: release.py "what changed"')
     notes = args[0].strip()
+    sys.path.insert(0, HERE)
+    import modnames
+    named = sorted(set(modnames.hits(notes) + modnames.online_hits(notes)), key=str.lower)
+    if named:
+        sys.exit('release notes are public: describe the change without naming mods or packs. Named: ' + ', '.join(named))
     version = version or next_version()
     if not re.fullmatch(r'\d+\.\d+\.\d+', version):
         sys.exit(f'not a version: {version}')
