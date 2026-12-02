@@ -822,7 +822,7 @@ fn dispatch(cmd: &str, args: &Value, jobs: &Shared, app: &tauri::AppHandle) -> R
         "ping" => Ok(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") })),
         "help" => Ok(json!({ "commands": ["ping", "copies", "launch", "gate", "status", "wait", "kill", "mods", "mod-enable",
             "mod-disable", "mod-add", "mod-remove", "mod-install", "updates", "mod-update", "duplicates", "reports", "diagnose", "log",
-            "screenshots", "lightning", "timeline", "copy-pack", "app-commands", "app", "release-submit", "release-status", "release-promote",
+            "screenshots", "lightning", "timeline", "copy-pack", "new-copy", "app-commands", "app", "release-submit", "release-status", "release-promote",
             "release-rollback", "release-retry", "release-optout", "errors", "game-query", "game-cmd", "game-scenario", "game-test", "game-result", "game-stop", "game-quit", "bisect", "config-sync"],
             "note": "Every launch waits for the shared bench lock; use wait instead of polling status." })),
         "copies" => copies(),
@@ -1066,6 +1066,7 @@ fn dispatch(cmd: &str, args: &Value, jobs: &Shared, app: &tauri::AppHandle) -> R
                 "session": s, "phases": prism::timeline::phases(s) })).collect::<Vec<_>>() }))
         }
         "copy-pack" => copy_pack(args, jobs),
+        "new-copy" => new_copy(args),
         _ => Err(format!("unknown command \"{cmd}\"; try help")),
     }
 }
@@ -2107,8 +2108,9 @@ fn loader_version(dir: &Path) -> String {
             let noted = std::fs::read_to_string(dir.join(".obelisk").join("loader-version")).ok().map(|v| v.trim().to_string());
             let play = || prism::list_instances(&prism::data_dir()).into_iter().find(|i| i.id == TARGET_PACK).map(|i| i.loader_version);
             [noted, play()].into_iter().flatten()
-                .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.'))
-                .map(|v| format!("neoforge-{v}"))
+                .filter(|v| plain_version(v))
+                // A bare number is a NeoForge version; a full id (1.20.1-forge-47.4.0) is any installed loader (new_copy).
+                .map(|v| if v.chars().all(|c| c.is_ascii_digit() || c == '.') { format!("neoforge-{v}") } else { v })
                 .find(|n| Path::new(&tb().install).join("versions").join(n).join(format!("{n}.json")).is_file())
         })
         .unwrap_or_else(|| DEFAULT_VERSION.into())
@@ -2123,7 +2125,8 @@ fn game_command(dir: &Path, extra: &[String]) -> Result<(String, Vec<String>), S
         serde_json::from_slice(&std::fs::read(&p).map_err(|e| format!("{p}: {e}"))?).map_err(|e| e.to_string())
     };
     let neo = read(format!("{install}/versions/{version}/{version}.json"))?;
-    let van = read(format!("{install}/versions/1.21.1/1.21.1.json"))?;
+    let mc = neo["inheritsFrom"].as_str().filter(|v| plain_version(v)).unwrap_or(HARNESS_MC).to_string();
+    let van = read(format!("{install}/versions/{mc}/{mc}.json"))?;
     let mut cp: Vec<String> = vec![];
     for p in lib_paths(&neo["libraries"], &lib).into_iter().chain(lib_paths(&van["libraries"], &lib)) {
         if !cp.contains(&p) && Path::new(&p).exists() {
@@ -2132,7 +2135,9 @@ fn game_command(dir: &Path, extra: &[String]) -> Result<(String, Vec<String>), S
     }
     let copy = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     override_libraries(&mut cp, &copy_source(&copy).libraries, &lib)?;
-    cp.push(format!("{install}/versions/{version}/{version}.jar"));
+    // Forge's installer leaves its own version jar out (the vanilla launcher copies the game jar there): use the game's.
+    let own = format!("{install}/versions/{version}/{version}.jar");
+    cp.push(if Path::new(&own).is_file() { own } else { format!("{install}/versions/{mc}/{mc}.jar") });
     let game_dir = dir.to_string_lossy().replace('\\', "/");
     let subs = [("${library_directory}", lib.clone()), ("${classpath_separator}", ";".into()), ("${version_name}", version.clone()),
         ("${natives_directory}", format!("{install}/natives/{version}")), ("${launcher_name}", "obelisk".into()),
@@ -2164,7 +2169,62 @@ fn game_command(dir: &Path, extra: &[String]) -> Result<(String, Vec<String>), S
         "--assetIndex", van.pointer("/assetIndex/id").and_then(|v| v.as_str()).unwrap_or("17"), "--uuid", &uuid,
         "--accessToken", "0", "--clientId", "0", "--xuid", "0", "--userType", "legacy", "--versionType", "release"].map(String::from));
     a.extend(neo.pointer("/arguments/game").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|s| s.as_str()).map(String::from));
-    Ok((format!("{install}/java/java-runtime-delta/bin/java.exe"), a))
+    // The Java that Minecraft version names (1.20.1: java-runtime-gamma, Java 17), when the bench has it.
+    let java = van.pointer("/javaVersion/component").and_then(|v| v.as_str()).filter(|v| plain_version(v))
+        .map(|c| format!("{install}/java/{c}/bin/java.exe")).filter(|j| Path::new(j).is_file())
+        .unwrap_or_else(|| format!("{install}/java/java-runtime-delta/bin/java.exe"));
+    if van.pointer("/javaVersion/majorVersion").and_then(|v| v.as_u64()).is_some_and(|m| m < 21) {
+        a.retain(|x| x != "-XX:+ZGenerational"); // Java 17 has only the older single-generation ZGC
+    }
+    Ok((java, a))
+}
+
+/// The Minecraft version the test harness is built for; copies on other versions run without it.
+const HARNESS_MC: &str = "1.21.1";
+
+fn plain_version(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 64 && !v.contains("..") && !v.starts_with(['.', '-']) && v.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
+}
+
+/// The Minecraft version a copy runs (its loader's inheritsFrom), else the harness one.
+fn copy_mc(dir: &Path) -> String {
+    let v = loader_version(dir);
+    std::fs::read(Path::new(&tb().install).join("versions").join(&v).join(format!("{v}.json"))).ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|j| j["inheritsFrom"].as_str().filter(|m| plain_version(m)).map(String::from))
+        .unwrap_or_else(|| HARNESS_MC.into())
+}
+
+/// new_copy: an empty test copy on any loader the bench has installed (no mods; add them with mod_add/mod_install).
+fn new_copy(args: &Value) -> Result<Value, String> {
+    let to_name = need(args, "to")?.to_string();
+    plain_name(&to_name, "to")?;
+    if NOT_COPIES.contains(&to_name.to_ascii_lowercase().as_str()) {
+        return Err(format!("{to_name} is reserved"));
+    }
+    let versions = Path::new(&tb().install).join("versions");
+    let loaders: Vec<String> = std::fs::read_dir(&versions).into_iter().flatten().flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| (n.contains("forge") || n.contains("fabric")) && versions.join(n).join(format!("{n}.json")).is_file())
+        .collect();
+    let version = need(args, "version")?.to_string();
+    if !plain_version(&version) || !loaders.contains(&version) {
+        return Err(format!("version must be one the bench has installed: {}", loaders.join(", ")));
+    }
+    let taken = |d: PathBuf| d.exists() && std::fs::read_dir(&d).map(|mut d| d.next().is_some()).unwrap_or(true);
+    if copy_roots().into_iter().any(|r| taken(r.join(&to_name))) {
+        return Err(format!("{to_name} already exists in the test bench; pick a new name"));
+    }
+    let to = new_copy_root().join(&to_name);
+    for d in ["config", "mods", ".obelisk"] {
+        std::fs::create_dir_all(to.join(d)).map_err(|e| format!("can't make {}: {e}", to.join(d).display()))?;
+    }
+    std::fs::write(to.join(".obelisk").join("loader-version"), &version).map_err(|e| e.to_string())?;
+    let mc = copy_mc(&to);
+    let note = if mc == HARNESS_MC { "full test bench (harness, screenshots, probes)".to_string() } else {
+        format!("Minecraft {mc}: plain launches and log checks only; the test harness (screenshots, probes, test_world, game_test) is {HARNESS_MC}-only, and without it the game window takes focus, so its launches wait until the user is away")
+    };
+    Ok(json!({ "copy": to_name, "path": to.to_string_lossy(), "version": version, "minecraft": mc, "note": note }))
 }
 
 /// The cross-PC scenario (same on every PC, so two runs compare mod by mod): a fixed-seed normal world flown
@@ -2296,6 +2356,13 @@ fn launch(args: &Value, jobs: &Shared) -> Result<Value, String> {
         // Its own name: the Lightning mod takes over a recording called "lightning" and stops it when its start-up
         // capture ends, which cut this one off at the first join.
         extra.push(format!("-XX:StartFlightRecording=name=obelisk,settings=profile,class-loading=true{roots},flush-interval=1s,filename={out}/obelisk-{stamp}.jfr,dumponexit=true"));
+    }
+    if copy_mc(&dir) != HARNESS_MC {
+        if build_world.is_some() { return Err(format!("test_world needs the test harness, which is {HARNESS_MC}-only")); }
+        // No harness: the window grabs focus and the mouse, so never while the user is at the PC.
+        if let Some(why) = user_not_away() {
+            return Err(format!("{name} runs without the test harness (not {HARNESS_MC}), so its window takes focus; it launches only while the user is away ({why})"));
+        }
     }
     let mut swap = ModSwap::plan(&dir, args)?;
     // Benchmark run conditions (user, 2026-11-02): no Dynamic FPS (it throttles an unfocused window) and no Absolute
@@ -2592,13 +2659,20 @@ fn run_game(jobs: Shared, id: u32, dir: PathBuf, lock: String, eta: u64, timeout
         }
         swap.apply()?;
         // Test rules: harness jar (no mouse grab, no focus), muted, keeps running unfocused.
+        let harnessed = copy_mc(&dir) == HARNESS_MC;
+        if !harnessed {
+            // A harness from the wrong Minecraft version would stop the game loading.
+            for e in std::fs::read_dir(dir.join("mods")).into_iter().flatten().flatten() {
+                if e.file_name().to_string_lossy().starts_with("testharness") { let _ = trash::delete(e.path()); }
+            }
+        }
         let has_harness = std::fs::read_dir(dir.join("mods")).into_iter().flatten().flatten()
             .any(|e| e.file_name().to_string_lossy().starts_with("testharness"));
         // Kept current: an older harness in the copy lacks newer switches (camera aim).
         let harness = Path::new(&tb().harness);
         let jar = dir.join("mods").join(harness.file_name().ok_or("the test bench names no harness jar")?);
         let stale = std::fs::read(&jar).ok() != std::fs::read(harness).ok();
-        if !has_harness || stale {
+        if harnessed && (!has_harness || stale) {
             for e in std::fs::read_dir(dir.join("mods")).into_iter().flatten().flatten() {
                 if e.file_name().to_string_lossy().starts_with("testharness") {
                     let _ = std::fs::remove_file(e.path());

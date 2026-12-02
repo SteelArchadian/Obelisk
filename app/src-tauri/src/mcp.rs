@@ -106,6 +106,8 @@ pub(crate) fn tools() -> Value {
             obj(json!({ "action": { "type": "string", "enum": ["status", "approve", "reject", "sync"] }, "id": int(), "all": { "type": "boolean" } }), &[])),
         t("copy_pack", "New test copy (in D:/Modding/Claude) from a copy or \"play\". Never copies saves: launch it with new_world=<seed> for a small fresh test world, or pass world=<save name> to bring that one save.",
             obj(json!({ "from": copy, "to": st(), "world": st(), "owner": st() }), &["from", "to"])),
+        t("new_copy", "New empty test copy (no mods) on any loader the bench has installed, e.g. version=\"1.20.1-forge-47.4.0\" for Forge 1.20.1. A wrong version lists the installed ones. Copies not on 1.21.1 run without the test harness: plain launches and log checks only, and only while the user is away.",
+            obj(json!({ "to": st(), "version": st(), "owner": st() }), &["to", "version"])),
     ])
 }
 
