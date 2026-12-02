@@ -35,7 +35,9 @@ export type FileInfo = {
   update: { id: string; name: string; fileName: string; blocked: boolean; modrinth?: [string, string] } | null;
 };
 export type ManualDownload = {
-  world?: string; name: string; page: string; fileName: string; sha1: string; size: number; folder: string; indexToml: string; replaces: string | null;
+  world?: string; name: string; page: string; download?: string; fileName: string; sha1: string; size: number; folder: string; indexToml: string; replaces?: string | null;
+  /** More files the same install needs from curseforge.com, one after another. */
+  more?: ManualDownload[];
 };
 export type Version = {
   id: string; project_id: string; name: string; version_number: string; version_type: string;

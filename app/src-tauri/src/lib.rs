@@ -1164,13 +1164,8 @@ async fn check_updates(app: tauri::AppHandle, mr: tauri::State<'_, Mr>, instance
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ManualDownload {
-    name: String,
-    page: String,
-    file_name: String,
-    sha1: String,
-    size: u64,
-    folder: String,
-    index_toml: String,
+    #[serde(flatten)]
+    file: prism::curseforge::ManualFile,
     replaces: Option<String>,
 }
 
@@ -1212,38 +1207,58 @@ async fn apply_update(mr: tauri::State<'_, Mr>, instance_id: String, info: serde
 }
 
 fn manual(project: &serde_json::Value, file: &serde_json::Value, folder: &str, replaces: Option<String>) -> ManualDownload {
-    ManualDownload {
-        name: project["name"].as_str().unwrap_or_default().into(),
-        page: format!("{}/files/{}", project["links"]["websiteUrl"].as_str().unwrap_or_default().trim_end_matches('/'), file["id"]),
-        file_name: file["fileName"].as_str().unwrap_or_default().into(),
-        sha1: prism::curseforge::sha1_of(file),
-        size: file["fileLength"].as_u64().unwrap_or(0),
-        folder: folder.into(),
-        index_toml: prism::curseforge::index_toml(project, file),
-        replaces,
-    }
+    ManualDownload { file: prism::curseforge::manual_file(project, file, folder), replaces }
 }
 
-/// A file CurseForge only serves on its own site: its page in an Obelisk window, so the user's Download click saves
-/// straight to Downloads (where `await_download` picks it up) without a trip to the browser. The window closes
-/// once the download is done.
+/// What the open download window's Download fetches when the page tries to hand off to the CurseForge app.
+static CF_DOWNLOAD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// A file CurseForge only serves on its own site: its download page in an Obelisk window. The user's Download click
+/// saves straight to Downloads (where `await_download` picks it up), never into the CurseForge app: a hand-off to
+/// the app ("curseforge://") is turned into the site's own download of the same file. The window closes once the
+/// download is done.
 #[tauri::command]
-async fn cf_download_window(app: tauri::AppHandle, page: String) -> Result<(), String> {
+async fn cf_download_window(app: tauri::AppHandle, page: String, download: Option<String>) -> Result<(), String> {
     use tauri::Manager;
     const WINDOW: &str = "cf-download";
+    let site = |u: &tauri::Url| u.scheme() == "https" && u.host_str().is_some_and(|h| h == "www.curseforge.com" || h == "curseforge.com");
     let url: tauri::Url = page.parse().map_err(|e| format!("{e}"))?;
-    if !url.host_str().is_some_and(|h| h == "www.curseforge.com" || h == "curseforge.com") {
+    if !site(&url) {
         return Err("not a curseforge.com page".into());
     }
+    let download = download.map(|d| d.parse::<tauri::Url>().map_err(|e| format!("{e}"))).transpose()?;
+    if download.as_ref().is_some_and(|d| !site(d)) {
+        return Err("not a curseforge.com download".into());
+    }
+    *CF_DOWNLOAD.lock().unwrap() = download.map(|d| d.to_string());
     if let Some(w) = app.get_webview_window(WINDOW) {
-        let _ = w.navigate(url);
-        let _ = w.unminimize();
-        let _ = w.set_focus();
-        return Ok(());
+        // Reused for the next file; one that can't be (closing, broken) is replaced by a new one.
+        if w.navigate(url.clone()).is_ok() {
+            let _ = w.show();
+            let _ = w.unminimize();
+            let _ = w.set_focus();
+            return Ok(());
+        }
+        let _ = w.destroy();
     }
     let downloads = app.path().download_dir().map_err(|e| e.to_string())?;
+    let nav_app = app.clone();
     let mut b = tauri::WebviewWindowBuilder::new(&app, WINDOW, tauri::WebviewUrl::External(url))
-        .title("Download from CurseForge").inner_size(1100.0, 820.0).center()
+        .title("Download from CurseForge").inner_size(1100.0, 820.0).center().focused(true)
+        .on_navigation(move |to| {
+            if matches!(to.scheme(), "https" | "http" | "about" | "data" | "blob") {
+                return true;
+            }
+            // "Open in the CurseForge app": the same file from the site instead.
+            let target = prism::curseforge::app_link_download(to.as_str()).or_else(|| CF_DOWNLOAD.lock().unwrap().clone());
+            if let Some(t) = target.and_then(|t| t.parse::<tauri::Url>().ok()) {
+                let app = nav_app.clone();
+                std::thread::spawn(move || {
+                    if let Some(w) = app.get_webview_window(WINDOW) { let _ = w.navigate(t); }
+                });
+            }
+            false
+        })
         .on_download(move |webview, event| {
             match event {
                 tauri::webview::DownloadEvent::Requested { url, destination } => {
@@ -2486,3 +2501,4 @@ pub fn run() {
             }
         });
 }
+

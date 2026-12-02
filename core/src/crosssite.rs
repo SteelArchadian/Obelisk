@@ -180,6 +180,13 @@ mod tests {
         assert_eq!(job["name"], "Kaleidoscope Lib");
         assert!(job["fileName"].as_str().unwrap().starts_with("kaleidoscope_lib-"));
         assert!(job["indexToml"].as_str().unwrap().contains("project-id = 1752159"));
+        // The site's browser download, never the /files/<id> page whose Download opens the CurseForge app.
+        assert!(job["page"].as_str().unwrap().contains("/kaleidoscope-lib/download/"), "{}", job["page"]);
+        let dl = job["download"].as_str().unwrap();
+        let tls = std::sync::Arc::new(native_tls::TlsConnector::new().unwrap());
+        let res = ureq::AgentBuilder::new().tls_connector(tls).redirects(0).build().head(dl).call();
+        let loc = match res { Ok(r) => r.header("location").map(str::to_string), Err(ureq::Error::Status(_, r)) => r.header("location").map(str::to_string), Err(e) => panic!("{e}") };
+        assert!(loc.as_deref().is_some_and(|l| l.contains("forgecdn.net") && l.split('?').next().unwrap().ends_with(".jar")), "{dl} -> {loc:?}");
         assert!(!tmp.path().join("mods").exists() || std::fs::read_dir(tmp.path().join("mods")).unwrap().next().is_none());
     }
 

@@ -91,15 +91,28 @@ export async function manualDownload(instanceId: string, job: ManualDownload, on
       doneCallbacks.splice(0).forEach((f) => f(e.payload.ok));
     });
   }
-  if (onDone) doneCallbacks.push(onDone);
-  await api.awaitDownload(instanceId, job);
-  // CurseForge's page in an Obelisk window; the browser only if that window can't open.
+  // Several blocked files (a mod and its library): one window after the other.
+  const [next, ...rest] = job.more ?? [];
+  const done = next
+    ? (ok: boolean) => { if (ok) manualDownload(instanceId, { ...next, world: job.world, more: rest }, onDone); else onDone?.(false); }
+    : onDone;
+  if (done) doneCallbacks.push(done);
+  const left = rest.length + (next ? 1 : 0);
+  const after = left ? ` (${left} more after this one)` : "";
   try {
-    await invoke("cf_download_window", { page: job.page });
-    toast(`${job.name}'s author only allows downloads on curseforge.com. Click Download in the window that opened and Obelisk will finish the install.`);
+    await api.awaitDownload(instanceId, job);
+  } catch (e) {
+    if (done) { const i = doneCallbacks.indexOf(done); if (i >= 0) doneCallbacks.splice(i, 1); }
+    toast(`${job.name}: ${e}`);
+    return;
+  }
+  // CurseForge's download page in an Obelisk window; the browser only if that window can't open.
+  try {
+    await invoke("cf_download_window", { page: job.page, download: job.download ?? null });
+    toast(`${job.name}'s author only allows downloads on curseforge.com. Click Download in the window that opened; Obelisk catches the file and finishes the install${after}.`);
   } catch {
     await openUrl(job.page);
-    toast(`${job.name}'s author only allows downloads on curseforge.com. Click Download there and Obelisk will finish the install.`);
+    toast(`${job.name}'s author only allows downloads on curseforge.com. Click Download on the page that opened; Obelisk finishes the install once it's in Downloads${after}.`);
   }
 }
 const doneCallbacks: ((ok: boolean) => void)[] = [];

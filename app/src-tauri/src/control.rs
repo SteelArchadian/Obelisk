@@ -964,8 +964,8 @@ fn dispatch(cmd: &str, args: &Value, jobs: &Shared, app: &tauri::AppHandle) -> R
                     .into_iter().filter(|i| i.provider == "curseforge").filter_map(|i| i.project_id.parse().ok()).collect();
                 match cf.install(&dir, id, file_id, &loader, &mc, &known)? {
                     prism::curseforge::InstallOutcome::Done { names } => names,
-                    prism::curseforge::InstallOutcome::Blocked { name, page, .. } =>
-                        return Err(format!("CurseForge only allows {name} to be downloaded on its website ({page}); ask the user")),
+                    prism::curseforge::InstallOutcome::Blocked { file, .. } =>
+                        return Err(format!("CurseForge only allows {} to be downloaded on its website ({}); ask the user", file.name, file.page)),
                 }
             } else {
                 let existing = mr.installed(&dir, &cache)?;

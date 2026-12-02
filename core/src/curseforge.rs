@@ -139,8 +139,39 @@ fn sort_field(sort: &str) -> u32 {
 pub enum InstallOutcome {
     /// Installed; display names (root first, then dependencies).
     Done { names: Vec<String> },
-    /// The author only allows downloads on curseforge.com: the user downloads it in a browser.
-    Blocked { names: Vec<String>, name: String, page: String, file_name: String, sha1: String, size: u64, folder: String, index_toml: String },
+    /// The author only allows downloads on curseforge.com: the user downloads `file` there, then each of `more`
+    /// (blocked dependencies). `names` were installed already.
+    Blocked { names: Vec<String>, #[serde(flatten)] file: ManualFile, more: Vec<ManualFile> },
+}
+
+/// A file its author only lets curseforge.com serve: the site's download page for it, the site's own download link
+/// (what that page's Download fetches), and what the download must match.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualFile { pub name: String, pub page: String, pub download: String, pub file_name: String, pub sha1: String, pub size: u64, pub folder: String, pub index_toml: String }
+
+/// The site download a "curseforge://" app hand-off stands for:
+/// `curseforge://install?addonId=<mod>&fileId=<file>` -> https://www.curseforge.com/api/v1/mods/<mod>/files/<file>/download
+pub fn app_link_download(link: &str) -> Option<String> {
+    let query = link.strip_prefix("curseforge://")?.split_once('?')?.1;
+    let num = |keys: &[&str]| query.split('&').filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| keys.iter().any(|x| k.eq_ignore_ascii_case(x))).and_then(|(_, v)| v.parse::<u64>().ok());
+    let (m, f) = (num(&["addonId", "projectId", "modId"])?, num(&["fileId"])?);
+    Some(format!("https://www.curseforge.com/api/v1/mods/{m}/files/{f}/download"))
+}
+
+pub fn manual_file(project: &Value, file: &Value, folder: &str) -> ManualFile {
+    let site = project["links"]["websiteUrl"].as_str().unwrap_or_default().trim_end_matches('/');
+    let (pid, fid) = (project["id"].as_u64().unwrap_or(0), file["id"].as_u64().unwrap_or(0));
+    ManualFile {
+        name: project["name"].as_str().unwrap_or_default().into(),
+        // The website's download page: a browser download, never the "open in the CurseForge app" hand-off of /files/<id>.
+        page: format!("{site}/download/{fid}"),
+        download: format!("https://www.curseforge.com/api/v1/mods/{pid}/files/{fid}/download"),
+        file_name: file["fileName"].as_str().unwrap_or_default().into(),
+        sha1: sha1_of(file), size: file["fileLength"].as_u64().unwrap_or(0),
+        folder: folder.into(), index_toml: index_toml(project, file),
+    }
 }
 
 impl Client {
@@ -381,6 +412,7 @@ impl Client {
 
         // Its required dependencies too (also when the root itself is download-blocked).
         let mut queue = required_deps(&file);
+        let mut blocked = Vec::new();
         let mut depth = 0;
         while !queue.is_empty() && depth < 8 {
             let mut next = Vec::new();
@@ -399,7 +431,8 @@ impl Client {
                 match placed {
                     Placed::Yes => names.push(dname),
                     Placed::AlreadyThere(_) => {}
-                    Placed::Blocked => names.push(format!("{dname} (download it on curseforge.com)")),
+                    // Opened for the user right after (it used to be only a name in the toast, with no window).
+                    Placed::Blocked => blocked.push(manual_file(&dp, &df, "mods")),
                     Placed::Unfit(why) => {
                         // Without it the game would crash, so the mod doesn't stay either.
                         if placed_root == Placed::Yes {
@@ -417,16 +450,14 @@ impl Client {
 
         if placed_root == Placed::Yes {
             names.insert(0, name);
-            Ok(InstallOutcome::Done { names })
         } else {
-            let page = format!("{}/files/{}", project["links"]["websiteUrl"].as_str().unwrap_or_default().trim_end_matches('/'), file["id"]);
-            Ok(InstallOutcome::Blocked {
-                names, name, page,
-                file_name: file["fileName"].as_str().unwrap_or_default().to_string(),
-                sha1: sha1_of(&file), size: file["fileLength"].as_u64().unwrap_or(0),
-                folder: folder.into(), index_toml: index_toml(&project, &file),
-            })
+            blocked.insert(0, manual_file(&project, &file, folder));
         }
+        if blocked.is_empty() {
+            return Ok(InstallOutcome::Done { names });
+        }
+        let file = blocked.remove(0);
+        Ok(InstallOutcome::Blocked { names, file, more: blocked })
     }
 
     /// What `install` would decide, with nothing written: the best file that loads in the pack and the same for each
@@ -698,6 +729,30 @@ mod tests {
         assert_eq!(loader_type("NeoForge"), Some(6));
         assert_eq!(class_id("shader"), Some(6552));
         assert_eq!(sort_field("downloads"), 6);
+    }
+
+    #[test]
+    fn site_only_files_download_from_the_site_not_the_app() {
+        // The /files/<id> page's Download opens the CurseForge app; the job must point at the browser download.
+        let project = serde_json::json!({"id": 1752159, "name": "Lib", "links": {"websiteUrl": "https://www.curseforge.com/minecraft/mc-mods/lib/"}});
+        let file = serde_json::json!({"id": 9393188, "fileName": "lib.jar", "fileLength": 5, "hashes": [{"algo": 1, "value": "AB"}]});
+        let m = manual_file(&project, &file, "mods");
+        assert_eq!(m.page, "https://www.curseforge.com/minecraft/mc-mods/lib/download/9393188");
+        assert_eq!(m.download, "https://www.curseforge.com/api/v1/mods/1752159/files/9393188/download");
+        assert_eq!((m.sha1.as_str(), m.size), ("ab", 5));
+        // Blocked carries the file's fields flat (what the app reads) plus the blocked dependencies after it.
+        let v = serde_json::to_value(InstallOutcome::Blocked { names: vec![], file: m.clone(), more: vec![m] }).unwrap();
+        assert_eq!(v["status"], "blocked");
+        assert_eq!(v["fileName"], "lib.jar");
+        assert_eq!(v["more"][0]["download"], "https://www.curseforge.com/api/v1/mods/1752159/files/9393188/download");
+    }
+
+    #[test]
+    fn app_hand_off_becomes_the_site_download() {
+        assert_eq!(app_link_download("curseforge://install?addonId=1752159&fileId=9393188").as_deref(),
+            Some("https://www.curseforge.com/api/v1/mods/1752159/files/9393188/download"));
+        assert_eq!(app_link_download("curseforge://install?addonId=x"), None);
+        assert_eq!(app_link_download("https://www.curseforge.com/?addonId=1&fileId=2"), None);
     }
 
     #[test]
