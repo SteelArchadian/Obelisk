@@ -40,6 +40,12 @@ pub fn label(exclusive: bool, measured: bool, not_away: Option<String>, playing:
                     Some(n) if n > 0 => format!("waiting for the bench lock: {n} run{} queued ahead, first {}", if n == 1 { "" } else { "s" }, waiting[0]),
                     // benchlock also waits for free memory (RAM_PER_GAME_GB): say so, not "checking" (Overseer 11-26:
                     // job 3572 sat 25 min with 6 GB free behind that text).
+                    // Games started outside the queue still take test slots (12-02: a gradle runServer held the only
+                    // hot-room slot an hour behind the "checking" text): name them.
+                    _ if outside_full(q) => {
+                        let o: Vec<&str> = q["outside"].as_array().into_iter().flatten().filter_map(|g| g.as_str()).collect();
+                        format!("waiting for a test slot: taken by a game started outside the queue ({}); close it or wait", o.join(", "))
+                    }
                     _ => match free_ram {
                         Some(gb) if gb < 10.0 => format!("waiting for free memory: {gb:.1} GB free, a test game needs 10 GB"),
                         _ => format!("waiting for the bench lock (checking that no game is running in {copy})"),
@@ -49,6 +55,13 @@ pub fn label(exclusive: bool, measured: bool, not_away: Option<String>, playing:
         }
         _ => None,
     }
+}
+
+/// Games outside the queue fill every free slot (`slots` from benchlock; absent in old versions = 1).
+fn outside_full(q: &Value) -> bool {
+    let n = q["outside"].as_array().map_or(0, |a| a.len());
+    let held = q["shared"].as_array().map_or(0, |a| a.len());
+    n > 0 && n + held >= q["slots"].as_u64().unwrap_or(1) as usize
 }
 
 #[cfg(test)]
@@ -93,5 +106,15 @@ mod tests {
         // Same copy busy beats the slot line.
         let d = label(false, false, None, None, Some(&q(&[("Other", "a")], &[])), "a", "me", None).unwrap();
         assert!(d.contains("shared by Other in a"), "{d}");
+    }
+
+    #[test]
+    fn names_game_outside_queue() {
+        let mut v = q(&[], &[("me", Some("c"))]);
+        v["outside"] = json!(["61456 server C:/mcw/cs"]); v["slots"] = json!(1);
+        let l = label(false, false, None, None, Some(&v), "c", "me", Some(20.0)).unwrap();
+        assert!(l.contains("outside the queue (61456 server C:/mcw/cs)"), "{l}");
+        v["slots"] = json!(2); // a free slot left: not blocked by it
+        assert!(label(false, false, None, None, Some(&v), "c", "me", Some(20.0)).unwrap().contains("checking"));
     }
 }
