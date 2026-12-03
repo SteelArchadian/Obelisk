@@ -1254,8 +1254,10 @@ pub(crate) fn game_test(args: &Value, jobs: &Shared) -> Result<Value, String> {
     // scene: a small flat grass world with time, weather and spawning frozen, for scripted situations (summon, punch,
     // shot steps). Noon with the daylight cycle off (user 11-27: night shots and cycling time made bad pictures);
     // summoned undead don't burn (the harness clears fire on obt_nofire mobs). The chat's own test_world or world wins.
+    // Border 2048: the wall is drawn (cyan diagonal stripes across sky and ground) whenever it is within render
+    // distance, and the old 64 put it 32 blocks away in every shot. 1024 away is past the 32-chunk maximum (512).
     if scene && ["test_world", "world", "new_world"].iter().all(|k| o.get(*k).is_none_or(Value::is_null)) {
-        o.insert("test_world".into(), json!({ "layers": [{ "block": "minecraft:grass_block", "height": 1 }], "border": 64, "game_mode": "creative",
+        o.insert("test_world".into(), json!({ "layers": [{ "block": "minecraft:grass_block", "height": 1 }], "border": 2048, "game_mode": "creative",
             "setup": ["gamerule doDaylightCycle false", "time set noon", "gamerule doWeatherCycle false", "weather clear",
                 "gamerule doMobSpawning false", "gamerule doPatrolSpawning false", "gamerule doTraderSpawning false", "kill @e[type=!player]"] }));
     }

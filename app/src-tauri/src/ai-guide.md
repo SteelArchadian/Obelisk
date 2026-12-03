@@ -19,10 +19,10 @@ game_test {copy, owner, purpose, preset, steps} launches, waits for the world, r
 and returns load stages, per-phase resources, each step's result, log errors by mod and the profiler summary.
 background: true returns the job at once; read it with game {op: result}.
 
-- preset "scene": a 64x64 flat grass world, creative, frozen at noon; steps start once the terrain is drawn. About as
+- preset "scene": a flat grass world (border 2048, so its wall never shows in a shot), creative, frozen at noon; steps start once the terrain is drawn. About as
   fast as the pack can load.
 - preset "basic": visit four structures. "stress": chests, mobs, hop, flyover. "dyno": Block Dyno's heavy plan.
-- Your own world: test_world {layers [{block,height}], terrain flat|normal, border, platform, spawn, game_mode,
+- Your own world: test_world {layers [{block,height}], terrain flat|normal, border (a wall within render distance shows as cyan stripes in shots), platform, spawn, game_mode,
   setup [commands], events [{at,every,command}]}, or world / new_world. Test worlds are frozen at noon unless setup
   sets the time or the daylight cycle, or night: true.
 
