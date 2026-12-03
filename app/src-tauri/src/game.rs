@@ -395,7 +395,11 @@ impl Game<'_> {
                 f if f.as_u64().is_some_and(|n| (1..=60).contains(&n)) => req["frames"] = f.clone(),
                 f => return Err(format!("record frames {f}: \"all\" or a number 1-60 (keep every Nth frame)")),
             }
-            if let Some(m) = v["max"].as_u64() { req["max"] = json!(m.clamp(1, 1800)) }
+            match &v["max"] {
+                Value::Null => {}
+                m if m.as_u64().is_some_and(|n| (1..=1800).contains(&n)) => req["max"] = m.clone(),
+                m => return Err(format!("record max {m}: a whole number 1-1800 (frames kept at most)")),
+            }
             let during: Vec<Value> = v["during"].as_array().cloned().unwrap_or_default();
             if during.is_empty() { return self.ask(req) }
             // Recording while other steps run (fly a path, walk through a portal): artifacts that only show in motion.

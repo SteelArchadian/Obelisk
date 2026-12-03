@@ -2203,6 +2203,11 @@ fn game_command(dir: &Path, extra: &[String]) -> Result<(String, Vec<String>), S
     // ("Modules minecraft and _1._21._1 export package net.minecraft.client": every test launch died, 0.2.206-209).
     let own = format!("{install}/versions/{version}/{version}.jar");
     if Path::new(&own).is_file() { cp.push(own); }
+    // A library list naming the plain game jar would bring the same clash back: drop it and say so.
+    let plain = format!("{install}/versions/{mc}/{mc}.jar");
+    if drop_plain_game_jar(&mut cp, &plain) {
+        crate::errlog::record("launch class path", &format!("{version}: dropped {mc}.jar from the class path (it clashes with the loader's game module)"));
+    }
     let game_dir = dir.to_string_lossy().replace('\\', "/");
     let subs = [("${library_directory}", lib.clone()), ("${classpath_separator}", ";".into()), ("${version_name}", version.clone()),
         ("${natives_directory}", format!("{install}/natives/{version}")), ("${launcher_name}", "obelisk".into()),
@@ -2247,7 +2252,7 @@ fn game_command(dir: &Path, extra: &[String]) -> Result<(String, Vec<String>), S
 /// The Minecraft version the test harness is built for; copies on other versions run without it.
 const HARNESS_MC: &str = "1.21.1";
 
-use prism::loaderid::{loader_id, plain_version};
+use prism::loaderid::{drop_plain_game_jar, loader_id, plain_version};
 
 /// The Minecraft version a copy runs (its loader's inheritsFrom), else the harness one.
 fn copy_mc(dir: &Path) -> String {

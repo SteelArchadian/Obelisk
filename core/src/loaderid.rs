@@ -48,3 +48,25 @@ mod tests {
         }
     }
 }
+
+/// Takes the plain game jar off a launch class path; true when it was there. Both loaders' bootstrap turns it into a
+/// second module exporting net.minecraft.client, and the game dies at start (0.2.206-209).
+pub fn drop_plain_game_jar(cp: &mut Vec<String>, plain: &str) -> bool {
+    let had = cp.iter().any(|p| p == plain);
+    cp.retain(|p| p != plain);
+    had
+}
+
+#[cfg(test)]
+mod class_path_tests {
+    #[test]
+    fn plain_game_jar_never_on_class_path() {
+        let plain = "I/versions/1.21.1/1.21.1.jar";
+        let own = "I/versions/neoforge-21.1.265/neoforge-21.1.265.jar".to_string();
+        let mut cp = vec!["I/libraries/a.jar".to_string(), plain.to_string(), own.clone(), plain.to_string()];
+        assert!(super::drop_plain_game_jar(&mut cp, plain));
+        assert_eq!(cp, vec!["I/libraries/a.jar".to_string(), own]);
+        assert!(!super::drop_plain_game_jar(&mut cp, plain));
+        assert_eq!(cp.len(), 2);
+    }
+}
