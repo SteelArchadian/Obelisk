@@ -2377,7 +2377,7 @@ pub fn run() {
             if !sandboxed() {
                 std::thread::spawn(mcp::refresh_helper);
             }
-            selfupdate::watch(app.handle().clone(), hidden, || !control::busy() && running_java().is_empty());
+            selfupdate::watch(app.handle().clone(), hidden, || !control::mid_run() && running_java().is_empty());
             app.manage(std::sync::Arc::new(prism::modrinth::Client::new()?));
             // Shared packs: pull friends' changes every minute while Obelisk runs (only once a pack is shared).
             let net: ShareNet = Default::default();

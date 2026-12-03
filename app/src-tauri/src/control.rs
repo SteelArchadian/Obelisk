@@ -348,9 +348,36 @@ pub fn start(app: tauri::AppHandle) {
 
 static ACTIVE: std::sync::OnceLock<Shared> = std::sync::OnceLock::new();
 
-/// A chat's job is queued or running (restarting Obelisk now would lose it).
-pub fn busy() -> bool {
-    ACTIVE.get().is_some_and(|j| j.0.lock().unwrap().list.values().any(|j| j.state == "queued" || j.state == "running"))
+/// Games that hold the bench lock now (from the moment benchlock grants it, through mod swaps and world prep, to the end).
+static IN_BENCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct InBench;
+impl InBench {
+    fn take() -> Self { IN_BENCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst); InBench }
+}
+impl Drop for InBench {
+    fn drop(&mut self) { IN_BENCH.fetch_sub(1, std::sync::atomic::Ordering::SeqCst); }
+}
+
+/// Would a restart cut a run short? Jobs still waiting their turn don't count: the journal submits them again after
+/// the restart (same id), so a queued update can land between runs on a bench that never empties.
+pub fn mid_run() -> bool {
+    IN_BENCH.load(std::sync::atomic::Ordering::SeqCst) > 0
+        || ACTIVE.get().is_some_and(|j| j.0.lock().unwrap().list.values().any(|j| j.state == "running"))
+}
+
+/// While an Obelisk update waits for the bench to go quiet, new runs hold back instead of taking the lock, so the
+/// runs in progress finish and the update installs (a bench busy back to back never had a 30 s gap: 0.2.207, 12-02).
+/// Held at most 15 min: an update that never finds its gap must not stall the bench.
+fn hold_for_update(jobs: &Shared, id: u32) {
+    let start = Instant::now();
+    while crate::selfupdate::self_update_queued() {
+        if start.elapsed() > Duration::from_secs(900) {
+            crate::errlog::record("update hold", &format!("job {id} held 15 min for a queued update; running it anyway"));
+            break;
+        }
+        update(jobs, id, |j| if j.detail != KILLED { j.detail = "waiting for the Obelisk update to install; this run starts again right after".into() });
+        std::thread::sleep(Duration::from_secs(5));
+    }
 }
 
 /// Remove the token when Obelisk quits, so stale files don't point at a dead port.
@@ -1829,7 +1856,43 @@ fn test_rules(dir: &Path) {
     set_option(&options, "fullscreen", "false");
     afk_cinema_off(dir);
     essential_no_update(dir);
+    bclib_no_patches(dir);
 }
+
+/// BCLib's data-fixer ("Guardian detected an incompatible World", ConfirmFix screen) stops a join until someone clicks,
+/// and the harness sees no buttons there (Overseer, 2026-12-02: gh-ody, ody-bl, betterx-td, pw-ghost). Copies run with
+/// patches.apply_patches false, as gate.py does; every other BCLib setting is kept. The play instance keeps its own.
+fn bclib_no_patches(dir: &Path) {
+    let file = dir.join("config").join("bclib").join("main.json");
+    let installed = file.is_file() || std::fs::read_dir(dir.join("mods")).into_iter().flatten().flatten()
+        .any(|e| e.file_name().to_string_lossy().to_ascii_lowercase().starts_with("bclib"));
+    if !installed { return }
+    let warn = |why: &str| crate::errlog::record("bclib patches", &format!("{}: {why}; a join may stop on its world-fix screen", file.display()));
+    // Copies are real copies (robocopy /XJ), but never write through a link that could reach the play instance.
+    let linked = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink() || is_reparse(&m));
+    if [dir.join("config"), dir.join("config").join("bclib"), file.clone()].iter().any(|p| linked(p)) {
+        return warn("config/bclib is a link, left alone");
+    }
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        let _ = std::fs::create_dir_all(file.parent().unwrap());
+        let _ = std::fs::write(&file, "{\n  \"patches\": {\n    \"apply_patches\": false\n  }\n}\n");
+        return
+    };
+    match prism::bclibcfg::patches_off(&text) {
+        Ok(Some(new)) => { let _ = std::fs::write(&file, new); }
+        Ok(None) => {}
+        Err(why) => warn(why),
+    }
+}
+
+#[cfg(windows)]
+fn is_reparse(m: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    m.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT: junctions too
+}
+#[cfg(not(windows))]
+fn is_reparse(_: &std::fs::Metadata) -> bool { false }
+
 
 /// Essential's loader asks in a window of its own whether to update Essential ("with-prompt"), and a quiet bench
 /// launch waits on that window forever. Copies never update it: autoUpdate=false in its own config file
@@ -2110,7 +2173,7 @@ fn loader_version(dir: &Path) -> String {
             [noted, play()].into_iter().flatten()
                 .filter(|v| plain_version(v))
                 // A bare number is a NeoForge version; a full id (1.20.1-forge-47.4.0) is any installed loader (new_copy).
-                .map(|v| if v.chars().all(|c| c.is_ascii_digit() || c == '.') { format!("neoforge-{v}") } else { v })
+                .map(|v| loader_id(&v))
                 .find(|n| Path::new(&tb().install).join("versions").join(n).join(format!("{n}.json")).is_file())
         })
         .unwrap_or_else(|| DEFAULT_VERSION.into())
@@ -2182,9 +2245,7 @@ fn game_command(dir: &Path, extra: &[String]) -> Result<(String, Vec<String>), S
 /// The Minecraft version the test harness is built for; copies on other versions run without it.
 const HARNESS_MC: &str = "1.21.1";
 
-fn plain_version(v: &str) -> bool {
-    !v.is_empty() && v.len() <= 64 && !v.contains("..") && !v.starts_with(['.', '-']) && v.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
-}
+use prism::loaderid::{loader_id, plain_version};
 
 /// The Minecraft version a copy runs (its loader's inheritsFrom), else the harness one.
 fn copy_mc(dir: &Path) -> String {
@@ -2597,6 +2658,7 @@ fn run_game(jobs: Shared, id: u32, dir: PathBuf, lock: String, eta: u64, timeout
     let me = std::process::id().to_string();
     let copy = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let eta_s = eta.to_string();
+    hold_for_update(&jobs, id);
     let mut acquire = vec!["acquire", &lock, "--pid", &me, "--wait", "--eta", &eta_s];
     if !exclusive { acquire.extend(["--shared", "--copy", &copy]); }
     if measured { acquire.push("--measured"); }
@@ -2637,6 +2699,7 @@ fn run_game(jobs: Shared, id: u32, dir: PathBuf, lock: String, eta: u64, timeout
     };
     update(&jobs, id, |j| if j.detail.starts_with("queued #") || j.detail.starts_with("waiting for the bench lock") || j.detail.starts_with("waiting: the user is playing") || j.detail.starts_with("waiting for a test slot") { j.detail.clear() });
     update(&jobs, id, |j| j.helper_pid = None);
+    let _in_bench = got.then(InBench::take);
     if !got {
         // The ticket names Obelisk's own pid, which stays alive, so benchlock.py never reaps it: a killed or failed
         // wait would hold its place in the queue for good (and a perf ticket keeps every shared run waiting).
@@ -3536,6 +3599,7 @@ fn gate(args: &Value, jobs: &Shared) -> Result<Value, String> {
     let jobs = jobs.clone();
     std::thread::spawn(move || {
         let r = (|| -> Result<String, String> {
+            hold_for_update(&jobs, id);
             let f = std::fs::File::create(&out).map_err(|e| e.to_string())?;
             let mut child = python().args(&a).current_dir(&tb().root).stdout(f.try_clone().map_err(|e| e.to_string())?).stderr(f)
                 .spawn().map_err(|e| e.to_string())?;
@@ -3658,3 +3722,4 @@ fn needs_download(e: String, what: &str) -> String {
         None => e,
     }
 }
+

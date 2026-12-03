@@ -56,7 +56,7 @@ pub async fn self_update_check(app: tauri::AppHandle) -> Option<Available> {
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
 fn idle() -> bool {
-    !super::control::busy() && super::running_java().is_empty()
+    !super::control::mid_run() && super::running_java().is_empty()
 }
 
 /// Download the newer release, check its signature, and install it; Obelisk closes and the new one starts.
@@ -69,6 +69,10 @@ pub async fn self_update_install(app: tauri::AppHandle) -> Result<String, String
         if !QUEUED.swap(true, Ordering::SeqCst) {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
+                // Clears the flag however this task ends (a panic too), so held runs never wait on a dead update.
+                struct Unqueue;
+                impl Drop for Unqueue { fn drop(&mut self) { QUEUED.store(false, Ordering::SeqCst); } }
+                let _unqueue = Unqueue;
                 let mut calm = 0;
                 while calm < 3 {
                     tokio::time::sleep(std::time::Duration::from_secs(10)).await;
@@ -79,7 +83,6 @@ pub async fn self_update_install(app: tauri::AppHandle) -> Result<String, String
                     Ok(None) => Ok(()),
                     Err(e) => Err(e),
                 };
-                QUEUED.store(false, Ordering::SeqCst);
                 if let Err(e) = res {
                     let _ = app.emit("self-update-failed", e);
                 }

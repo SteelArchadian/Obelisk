@@ -3441,7 +3441,7 @@ dependencies = [
 
 [[package]]
 name = "obelisk"
-version = "0.2.207"
+version = "0.2.209"
 dependencies = [
  "keyring",
  "notify",
