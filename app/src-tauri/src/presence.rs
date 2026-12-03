@@ -4,6 +4,7 @@
 //! it from the desktop, Start, the taskbar or the tray); otherwise it waits behind the app in front, or minimized.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::Manager;
 
@@ -18,6 +19,7 @@ unsafe extern "system" {
     fn SetWindowPos(h: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn GetLastInputInfo(info: *mut LastInput) -> i32;
     fn GetClassNameW(h: isize, name: *mut u16, max: i32) -> i32;
+    fn GetWindowLongW(h: isize, i: i32) -> i32;
 }
 #[repr(C)]
 struct LastInput { size: u32, time: u32 }
@@ -45,7 +47,45 @@ pub fn locked() -> bool {
     let h = unsafe { OpenInputDesktop(0, 0, 0x0100 /* DESKTOP_SWITCHDESKTOP */) };
     if h == 0 { return true }
     unsafe { CloseDesktop(h) };
-    false
+    // Windows 11's lock screen (LockApp) is a topmost window on the user's own desktop, so the test above misses it.
+    foreground_is_lock_screen()
+}
+
+/// Whether the window in front is the lock screen. The answer is kept per (window, process) so the 250 ms watcher
+/// doesn't open the process again every tick.
+fn foreground_is_lock_screen() -> bool {
+    static LAST: Mutex<(isize, u32, bool)> = Mutex::new((0, 0, false));
+    // Each unreadable window class is logged once (elevated apps would otherwise log on every focus change).
+    static NOTED: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+    let fg = unsafe { GetForegroundWindow() };
+    if fg == 0 { return false }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(fg, &mut pid) };
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.0 == fg && last.1 == pid { return last.2 }
+    let exe = exe_of(pid);
+    let class = class_of(fg);
+    if exe.is_none() && NOTED.lock().unwrap_or_else(|e| e.into_inner()).insert(class.clone()) {
+        crate::errlog::record("presence", &format!("could not read the program of the front window (class {class}); treating the lock-screen class as locked"));
+    }
+    let is = is_lock_window(exe.as_deref(), &class);
+    *last = (fg, pid, is);
+    is
+}
+
+/// The lock screen is LockApp.exe. If the program can't be read, its window class (a shared system one) counts too:
+/// wrongly staying quiet is harmless, wrongly coming to the front over the lock screen is not.
+fn is_lock_window(exe: Option<&str>, class: &str) -> bool {
+    match exe {
+        Some(e) => e.eq_ignore_ascii_case("lockapp.exe"),
+        None => class == "Windows.UI.Core.CoreWindow",
+    }
+}
+
+/// Where to put the window in the z-order: just under the app in front, or at the bottom when that app is topmost
+/// (placed after a topmost window it would become topmost too), is us, or there is none.
+fn insert_after(front: isize, us: isize, front_topmost: bool) -> isize {
+    if front != 0 && front != us && !front_topmost { front } else { 1 /* HWND_BOTTOM */ }
 }
 
 /// The user clicked or typed in the last few seconds (Windows also lets any app take the front once nobody has touched
@@ -168,7 +208,9 @@ pub fn show(w: &tauri::WebviewWindow, asked: bool, min: bool) {
         }
         // One call: placed under the app in front (or at the bottom) and shown there, so it never flashes on top.
         let front = GetForegroundWindow();
-        let after = if front != 0 && front != h { front } else { 1 /* HWND_BOTTOM */ };
+        // Placed after a topmost window (the lock screen, an always-on-top tool) would make this one topmost too.
+        let topmost = front != 0 && GetWindowLongW(front, -20) & 0x8 /* WS_EX_TOPMOST */ != 0;
+        let after = insert_after(front, h, topmost);
         SetWindowPos(h, after, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040); // NOSIZE NOMOVE NOACTIVATE SHOWWINDOW
     }
 }
@@ -212,5 +254,20 @@ mod tests {
     fn double_click_in_file_explorer_counts_only_when_explorer_started_us() {
         assert!(is_shell("explorer.exe", "CabinetWClass", true));
         assert!(!is_shell("code.exe", "CabinetWClass", true));
+    }
+    #[test]
+    fn lock_screen_is_lockapp_or_its_class_when_unreadable() {
+        assert!(is_lock_window(Some("lockapp.exe"), "anything"));
+        assert!(is_lock_window(Some("LockApp.exe"), "x"));
+        assert!(!is_lock_window(Some("code.exe"), "Windows.UI.Core.CoreWindow"));
+        assert!(is_lock_window(None, "Windows.UI.Core.CoreWindow"));
+        assert!(!is_lock_window(None, "Chrome_WidgetWin_1"));
+    }
+    #[test]
+    fn never_inserted_after_a_topmost_window() {
+        assert_eq!(insert_after(55, 9, true), 1);
+        assert_eq!(insert_after(55, 9, false), 55);
+        assert_eq!(insert_after(0, 9, false), 1);
+        assert_eq!(insert_after(9, 9, false), 1);
     }
 }
