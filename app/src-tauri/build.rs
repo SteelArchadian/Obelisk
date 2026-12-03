@@ -10,5 +10,11 @@ fn main() {
     for p in ["src", "tauri.conf.json", "Cargo.toml", "../src", "../build", "../../core/src"] {
         println!("cargo:rerun-if-changed={p}");
     }
-    tauri_build::build()
+    tauri_build::build();
+    // The unit-test exe gets no app manifest from tauri_build (it links the resources into the app only), so Windows
+    // loads old Common Controls and the test exe fails to start (0xc0000139). lib.rs links them into the test exe.
+    // Only the GNU toolchain (this app's) has the test-exe problem; nothing outside the lib.rs test attribute links "resource".
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        println!("cargo:rustc-link-search=native={}", std::env::var("OUT_DIR").unwrap());
+    }
 }

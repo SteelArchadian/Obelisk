@@ -49,10 +49,10 @@ pub(crate) fn scale(pcm: Vec<f32>, gain: f32) -> Vec<f32> {
 }
 
 /// Whether Obelisk's sounds should hold back right now: setting `muteInactive` (default on) while another window is in
-/// front.
+/// front; and always while the screen is locked.
 pub(crate) fn muted_now(app: &tauri::AppHandle, settings: &serde_json::Value) -> bool {
     use tauri::Manager;
-    settings.get("muteInactive").and_then(|v| v.as_bool()).unwrap_or(true)
+    crate::presence::locked() || settings.get("muteInactive").and_then(|v| v.as_bool()).unwrap_or(true)
         && !app.get_webview_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false)
 }
 

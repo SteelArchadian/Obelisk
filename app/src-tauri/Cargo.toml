@@ -1,6 +1,6 @@
 [package]
 name = "obelisk"
-version = "0.2.212"
+version = "0.2.213"
 description = "Obelisk - a CurseForge-style front end for Prism Launcher"
 authors = ["SteelArchadian"]
 license = "GPL-3.0-only"
@@ -14,6 +14,10 @@ edition = "2024"
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "obelisk_lib"
 crate-type = ["rlib"]  # cdylib/staticlib are for mobile; cdylib exceeds MinGW's export limit
+
+[features]
+# The public build: only the tools that work on any PC (no test bench, release keys or this PC's packs).
+public = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -35,6 +39,8 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 uiautomation = "0.25.1"
 png = "0.18"
+windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
+windows-core = "0.62"
 
 
 

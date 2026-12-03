@@ -11,8 +11,25 @@ fn copy_arg() -> Value {
     json!({ "type": "string", "description": "Test copy folder (see copies); \"play\" = the play instance, \"odyssey\" = the main Odyssey pack (both: reads and mod changes only, backed up first, never launched)" })
 }
 
+/// Tools the public build keeps: they work on any PC. Everything else needs the test bench, release keys or this
+/// PC's packs, and is left out of the public build's list and refused if called (build-split-answers.md #1).
+pub(crate) const PUBLIC_TOOLS: &[&str] = &["guide", "mods", "mod_set", "mod_add", "mod_install", "updates", "mod_update",
+    "reports", "diagnose", "log", "errors", "app_commands", "app"];
+
+/// Whether this build offers the tool (dashes or underscores).
+pub(crate) fn offered(name: &str) -> bool {
+    !cfg!(feature = "public") || PUBLIC_TOOLS.contains(&name.replace('-', "_").as_str())
+}
+
 // Kept short on purpose: every chat carries this list in its context on every turn (user, 2026-11-03).
 pub(crate) fn tools() -> Value {
+    let all = all_tools();
+    if !cfg!(feature = "public") { return all }
+    Value::Array(all.as_array().into_iter().flatten()
+        .filter(|t| t["name"].as_str().is_some_and(offered)).cloned().collect())
+}
+
+fn all_tools() -> Value {
     let copy = copy_arg();
     let obj = |props: Value, req: &[&str]| json!({ "type": "object", "properties": props, "required": req });
     let t = |name: &str, desc: &str, schema: Value| json!({ "name": name, "description": desc, "inputSchema": schema });
@@ -113,6 +130,7 @@ pub(crate) fn tools() -> Value {
 
 /// The merged tools (game, mod_set, release_pack) to the control API's own commands.
 fn route(name: &str, mut args: Value) -> Result<(String, Value), String> {
+    if !offered(name) { return Err(format!("{name} is not in this build (test bench tools are local only)")) }
     let take = |args: &mut Value, k: &str| args.as_object_mut().and_then(|o| o.remove(k)).and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
     Ok(match name {
         "game" => {
@@ -473,4 +491,31 @@ fn repoint_claude(helper: &std::path::Path) -> Result<(), String> {
     cfg["mcpServers"]["obelisk"]["command"] = json!(want);
     cfg["mcpServers"]["obelisk"]["args"] = json!(["--mcp"]);
     write_atomic(&path, &serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())?)
+}
+
+#[cfg(test)]
+mod public_list_tests {
+    use super::*;
+
+    // Every public name must be a real tool, so a rename can't silently drop a tool from the public build.
+    #[test]
+    fn public_names_are_real_tools() {
+        let all = all_tools();
+        let names: Vec<&str> = all.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        for p in PUBLIC_TOOLS { assert!(names.contains(p), "public tool {p} is not in the tool list"); }
+    }
+
+    #[test]
+    fn listed_tools_match_the_build() {
+        let listed: Vec<String> = tools().as_array().unwrap().iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
+        if cfg!(feature = "public") {
+            let mut want: Vec<String> = PUBLIC_TOOLS.iter().map(|s| s.to_string()).collect();
+            let mut got = listed.clone();
+            want.sort(); got.sort();
+            assert_eq!(got, want);
+            assert!(route("game", json!({})).is_err() && route("launch", json!({})).is_err());
+        } else {
+            assert_eq!(listed.len(), all_tools().as_array().unwrap().len());
+        }
+    }
 }

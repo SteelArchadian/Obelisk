@@ -23,6 +23,12 @@ mod cues;
 mod sfx;
 mod social;
 mod winplace;
+mod presence;
+// Test exe only: the app manifest (Common Controls 6) from tauri_build, or the test exe won't start (0xc0000139).
+#[cfg(all(test, windows, target_env = "gnu"))]
+#[link(name = "resource", kind = "static", modifiers = "+whole-archive")]
+unsafe extern "C" {}
+mod gamemute;
 
 /// The build stamp (`obelisk.exe --build-id`, used when publishing an update).
 pub fn build_id() -> &'static str {
@@ -1234,9 +1240,7 @@ async fn cf_download_window(app: tauri::AppHandle, page: String, download: Optio
     if let Some(w) = app.get_webview_window(WINDOW) {
         // Reused for the next file; one that can't be (closing, broken) is replaced by a new one.
         if w.navigate(url.clone()).is_ok() {
-            let _ = w.show();
-            let _ = w.unminimize();
-            let _ = w.set_focus();
+            presence::show(&w, false, false);
             return Ok(());
         }
         let _ = w.destroy();
@@ -1244,7 +1248,7 @@ async fn cf_download_window(app: tauri::AppHandle, page: String, download: Optio
     let downloads = app.path().download_dir().map_err(|e| e.to_string())?;
     let nav_app = app.clone();
     let mut b = tauri::WebviewWindowBuilder::new(&app, WINDOW, tauri::WebviewUrl::External(url))
-        .title("Download from CurseForge").inner_size(1100.0, 820.0).center().focused(true)
+        .title("Download from CurseForge").inner_size(1100.0, 820.0).center().visible(false)
         .on_navigation(move |to| {
             if matches!(to.scheme(), "https" | "http" | "about" | "data" | "blob") {
                 return true;
@@ -1279,7 +1283,9 @@ async fn cf_download_window(app: tauri::AppHandle, page: String, download: Optio
     if let Some(main) = app.get_webview_window("main") {
         b = b.parent(&main).map_err(|e| e.to_string())?;
     }
-    b.build().map_err(|e| e.to_string())?;
+    // Made hidden, then shown in front only if the user is at Obelisk: a chat's mod install leaves their app in front.
+    let w = b.build().map_err(|e| e.to_string())?;
+    presence::show(&w, false, false);
     Ok(())
 }
 
@@ -2170,13 +2176,12 @@ async fn kill_game(instance_id: String) -> Result<(), String> {
     }).await
 }
 
-/// Bring the main window back (from the tray, or when Obelisk is started a second time).
-fn show_main(app: &tauri::AppHandle) {
+/// Bring the main window back: from the tray (`asked`), or when Obelisk is started a second time, in front only if
+/// the user started it (a chat or installer starting it leaves the user's app in front, user 12-03).
+fn show_main(app: &tauri::AppHandle, asked: bool) {
     if let Some(w) = app.get_webview_window("main") {
         winplace::shown();
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
+        presence::show(&w, asked, false);
     }
 }
 
@@ -2305,6 +2310,7 @@ fn after_pid() {
 pub fn run() {
     after_pid();
     datadir::prepare();
+    presence::note_start();
     // Obelisk's own crashes land in errors.jsonl on this PC (nothing is sent anywhere), where the errors tool finds them.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -2317,11 +2323,13 @@ pub fn run() {
     }));
     tauri::Builder::default()
         // A second start just brings the running Obelisk to the front.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app, presence::second_start_was_user())))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            // A bench game muted by an Obelisk that crashed must never leave the play java muted.
+            std::thread::spawn(|| gamemute::sweep(|_| false));
             // Repair pack and Java paths an older Obelisk wrote in a form Prism misreads (see prism::heal_cfg).
             std::thread::spawn(|| {
                 let data = prism::data_dir();
@@ -2345,13 +2353,13 @@ pub fn run() {
                 let menu = Menu::with_items(app, &[&open, &quit])?;
                 let mut tray = TrayIconBuilder::with_id("obelisk").tooltip("Obelisk").menu(&menu).show_menu_on_left_click(false)
                     .on_menu_event(|app, e| match e.id.as_ref() {
-                        "open" => show_main(app),
+                        "open" => show_main(app, true),
                         "quit" => app.exit(0),
                         _ => {}
                     })
                     .on_tray_icon_event(|tray, e| {
                         if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-                            show_main(tray.app_handle());
+                            show_main(tray.app_handle(), true);
                         }
                     });
                 if let Some(icon) = app.default_window_icon() {
@@ -2372,6 +2380,7 @@ pub fn run() {
             }
             // Local control API for the user's Minecraft chats (see control.rs).
             control::start(app.handle().clone());
+            presence::watch_lock(app.handle().clone());
             releases::start();
             cfaccount::start(app.handle().clone());
             if !sandboxed() {

@@ -150,8 +150,7 @@ pub fn startup_done(app: tauri::AppHandle) {
 fn open_main(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         crate::winplace::shown();
-        let _ = w.show();
-        let _ = w.set_focus();
+        crate::presence::show(&w, false, false);
     }
     if let Some(w) = app.get_webview_window(WINDOW) {
         let _ = w.close();
@@ -192,31 +191,14 @@ pub fn resume_window(app: &tauri::AppHandle) -> bool {
     if now.saturating_sub(v["at"].as_u64().unwrap_or(0)) > 15 * 60 {
         return false;
     }
-    // ShowWindow's SW_SHOWNOACTIVATE and SW_SHOWMINNOACTIVE: shown, but the app in front stays in front.
-    let show_quietly = |cmd: i32| {
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
-            fn GetForegroundWindow() -> isize;
-            fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
-        }
-        if let Some(Ok(h)) = app.get_webview_window("main").map(|w| w.hwnd()) {
-            crate::winplace::shown();
-            let h = h.0 as isize;
-            unsafe {
-                ShowWindow(h, cmd);
-                // Shown without focus it still lands on top of everything: put it back under the app in front.
-                let front = GetForegroundWindow();
-                if cmd == 4 && front != 0 && front != h {
-                    SetWindowPos(h, front, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010); // NOSIZE | NOMOVE | NOACTIVATE
-                }
-            }
-        }
+    // In front only if the user is at Obelisk when it comes back; else behind their app, or minimized as it was.
+    let quietly = |min: bool| if let Some(w) = app.get_webview_window("main") {
+        crate::winplace::shown();
+        crate::presence::show(&w, false, min);
     };
     match v["state"].as_str().unwrap_or("") {
-        "focused" => open_main(app),
-        "behind" => show_quietly(4),
-        "minimized" => show_quietly(7),
+        "focused" | "behind" => quietly(false),
+        "minimized" => quietly(true),
         _ => {} // it was in the tray: it stays there
     }
     true
@@ -225,6 +207,8 @@ pub fn resume_window(app: &tauri::AppHandle) -> bool {
 /// A normal start: the small update window comes first and Obelisk's own window (created hidden) after it. If that
 /// window can't be made, or its page never answers, Obelisk opens anyway.
 pub fn start_window(app: &tauri::AppHandle) {
+    // Started by a chat or an installer, not the user: the start-up window works unseen and Obelisk opens behind.
+    let seen = crate::presence::started_by_user() || crate::presence::user_here();
     let made = tauri::WebviewWindowBuilder::new(app, WINDOW, tauri::WebviewUrl::App("updater".into()))
         .title("Obelisk")
         .inner_size(300.0, 340.0)
@@ -233,6 +217,8 @@ pub fn start_window(app: &tauri::AppHandle) {
         .decorations(false)
         .shadow(true)
         .center()
+        .visible(seen)
+        .focused(seen)
         .background_color(tauri::window::Color(0x16, 0x17, 0x1a, 0xff))
         .build();
     if made.is_err() {

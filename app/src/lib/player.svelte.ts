@@ -3,6 +3,7 @@
 // active window" is off), and fades in and out instead of cutting. MusicButton.svelte (the note on the left rail) pauses it.
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { listen } from "@tauri-apps/api/event";
 import { settings, TRACKS, soundGain } from "./settings.svelte";
 
 /** `files`: every file name in the user's music folder (for the shuffle's checkboxes). */
@@ -14,9 +15,11 @@ let at = 0;
 let loaded = "";
 let focused = typeof document !== "undefined" && document.hasFocus();
 let shown = true;
+let locked = false;
 let fader: ReturnType<typeof setInterval> | undefined;
 
-const wanted = () => settings.music.on && !music.paused && shown && (!settings.muteInactive || focused);
+// Never while the screen is locked, whatever the setting (user, 12-03).
+const wanted = () => settings.music.on && !music.paused && shown && !locked && (!settings.muteInactive || focused);
 const name = (path: string) => path.split(/[\\/]/).pop()!.replace(/\.[^.]+$/, "");
 
 /** Follows the window: focus for muting while inactive, and hidden in the tray (closed) means not open. */
@@ -24,7 +27,8 @@ export function watchWindow() {
   const win = getCurrentWindow();
   const a = win.onFocusChanged(({ payload }) => { focused = payload; if (payload) shown = true; sync(); });
   const b = win.onCloseRequested(() => { if (settings.closeToTray) { shown = false; sync(); } });
-  return () => { a.then((u) => u()); b.then((u) => u()); };
+  const c = listen<boolean>("screen-locked", ({ payload }) => { locked = payload; sync(); });
+  return () => { a.then((u) => u()); b.then((u) => u()); c.then((u) => u()); };
 }
 
 /** Brings the player in line with the settings and the window: loads what to play, then fades in or out. */

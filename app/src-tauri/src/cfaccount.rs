@@ -98,20 +98,19 @@ pub async fn cf_signin(app: tauri::AppHandle) -> Result<(), String> {
             let _ = app.emit("cf-account", me);
             return Ok(());
         }
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
+        crate::presence::show(&w, true, false); // the user clicked Sign in in Obelisk
         watch_signin(app);
         return Ok(());
     }
     let url = format!("{0}/api/v1/auth/login?returnUrl={0}/&registrationCompletedUrl={0}/signup/confirmation", cfsite::SITE);
     let mut b = tauri::WebviewWindowBuilder::new(&app, WINDOW, tauri::WebviewUrl::External(url.parse().map_err(|e| format!("{e}"))?))
-        .title("Sign in to CurseForge").inner_size(520.0, 760.0).center();
+        .title("Sign in to CurseForge").inner_size(520.0, 760.0).center().visible(false);
     // Owned by Obelisk's window, so clicking back into Obelisk doesn't bury it.
     if let Some(main) = app.get_webview_window("main") {
         b = b.parent(&main).map_err(|e| e.to_string())?;
     }
-    b.build().map_err(|e| e.to_string())?;
+    let w = b.build().map_err(|e| e.to_string())?;
+    crate::presence::show(&w, true, false); // the user clicked Sign in in Obelisk
     watch_signin(app);
     Ok(())
 }

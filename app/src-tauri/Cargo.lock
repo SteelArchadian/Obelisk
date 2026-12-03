@@ -3441,7 +3441,7 @@ dependencies = [
 
 [[package]]
 name = "obelisk"
-version = "0.2.212"
+version = "0.2.213"
 dependencies = [
  "keyring",
  "notify",
@@ -3459,6 +3459,8 @@ dependencies = [
  "tokio",
  "trash",
  "uiautomation",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
  "winreg",
 ]
 

@@ -1861,6 +1861,64 @@ fn test_rules(dir: &Path) {
     bclib_no_patches(dir);
 }
 
+/// Test copies play silent: master volume 0 in options.txt and in Configured Defaults' copy, which is put back over
+/// options.txt when the game starts (a copy of a pack that ships one played sound, user 12-03).
+fn mute_copy(dir: &Path) {
+    // Never write through a link that could reach the play instance (the user's real game).
+    let linked = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink() || is_reparse(&m));
+    let cd = dir.join("configureddefaults");
+    if [dir.join("options.txt"), cd.clone(), cd.join("options.txt")].iter().any(|p| linked(p)) {
+        crate::errlog::record("mute copy", &format!("{}: options.txt or configureddefaults is a link, left alone", dir.display()));
+        return;
+    }
+    // A copy without options.txt yet would start at full volume: it gets one holding just this (the game fills in the rest).
+    let options = dir.join("options.txt");
+    if !options.exists() { let _ = std::fs::write(&options, ""); }
+    // Without its version line the game throws the file out and starts on defaults (volume 100).
+    if std::fs::read_to_string(&options).is_ok_and(|t| !t.lines().any(|l| l.starts_with("version:"))) && copy_mc(dir) == HARNESS_MC {
+        let t = std::fs::read_to_string(&options).unwrap_or_default();
+        let _ = std::fs::write(&options, format!("version:3955\n{t}"));
+        crate::errlog::record("mute copy", &format!("{}: options.txt had no version line, added it", dir.display()));
+    }
+    set_option(&options, "soundCategory_master", "0.0");
+    fancymenu_silent(&dir.join("config").join("fancymenu"));
+    let defaults = dir.join("configureddefaults").join("options.txt");
+    if defaults.is_file() { set_option(&defaults, "soundCategory_master", "0.0"); }
+}
+
+/// FancyMenu title screens play video and browser audio (volume, media_volume, ...) that ignore the game's master
+/// slider: every "<x>volume = <n>" line in the copy's FancyMenu files becomes 0.0. Links are never followed.
+fn fancymenu_silent(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
+        if m.file_type().is_symlink() || is_reparse(&m) { continue }
+        if m.is_dir() { fancymenu_silent(&p); continue }
+        if p.extension().is_none_or(|x| x != "txt") { continue }
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            crate::errlog::record("mute copy", &format!("{}: not UTF-8 text, FancyMenu volumes there left as they are", p.display()));
+            continue
+        };
+        let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        let mut changed = false;
+        let out: Vec<String> = text.lines().map(|l| {
+            let t = l.trim_start();
+            match t.split_once(" = ") {
+                Some((k, v)) if k.ends_with("volume") && !k.contains(' ') && v.trim() != "0.0" && v.trim().parse::<f64>().is_ok() => {
+                    changed = true;
+                    format!("{}{k} = 0.0", &l[..l.len() - t.len()])
+                }
+                _ => l.to_string(),
+            }
+        }).collect();
+        if changed {
+            if let Err(e) = std::fs::write(&p, out.join(eol) + if text.ends_with('\n') { eol } else { "" }) {
+                crate::errlog::record("mute copy", &format!("{}: couldn't write: {e}", p.display()));
+            }
+        }
+    }
+}
+
 /// BCLib's data-fixer ("Guardian detected an incompatible World", ConfirmFix screen) stops a join until someone clicks,
 /// and the harness sees no buttons there (Overseer, 2026-12-02: gh-ody, ody-bl, betterx-td, pw-ghost). Copies run with
 /// patches.apply_patches false, as gate.py does; every other BCLib setting is kept. The play instance keeps its own.
@@ -2752,7 +2810,7 @@ fn run_game(jobs: Shared, id: u32, dir: PathBuf, lock: String, eta: u64, timeout
             }
             std::fs::copy(harness, &jar).map_err(|e| format!("test harness jar: {e}"))?;
         }
-        set_option(&dir.join("options.txt"), "soundCategory_master", "0.0");
+        mute_copy(&dir);
         test_rules(&dir);
         // This PC's own lighter settings for the copy (pc-overrides.json), keyed by the copy's name.
         let copy = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -2783,6 +2841,11 @@ fn run_game(jobs: Shared, id: u32, dir: PathBuf, lock: String, eta: u64, timeout
         // The CPU ceiling (KB #138) is ResCap's job, not Obelisk's: job objects and affinity changes on a child
         // process got Obelisk quarantined as a trojan (Defender ML, 11-12). Below-normal priority stays (creation flag).
         TEST_PIDS.lock().expect("test pids").insert(pid);
+        // Dropped on any exit from this run (panic or early return too), so a reused pid never stays listed and muted.
+        let pid_guard = PidGuard(pid);
+        // Silent however the game started: every audio session of the game and its helper processes is muted as soon
+        // as it shows up, and kept muted; unmuted when the run ends (Windows remembers a mute per app).
+        std::thread::spawn(move || crate::gamemute::keep_muted(pid, || TEST_PIDS.lock().is_ok_and(|t| t.contains(&pid))));
         let mut retakes = HashMap::new();
         update(&jobs, id, |j| { j.state = "running".into(); j.pid = Some(pid); j.java = Some(java.clone()); });
         let t0 = Instant::now();
@@ -2871,15 +2934,18 @@ fn run_game(jobs: Shared, id: u32, dir: PathBuf, lock: String, eta: u64, timeout
                 stall.quiet_for() >= Duration::from_secs(HUNG_SECS)
             };
             if hung && kill_now.is_none() {
+                crate::gamemute::release(pid);
                 let t = (prism::timeline::now_ms() - click_ms) as f64 / 1000.0;
                 break corpse(pid, &mut game, &java, &runs, id, &dir, t, if in_world { "window not responding" } else { "no progress" }, &jobs);
             }
             if let Some(p) = playing.lock().expect("playing").take() {
+                crate::gamemute::release(pid);
                 super::kill_tree(pid);
                 let _ = game.wait();
                 break format!("{INVALID}: stopped because the user {} ({p})", if exclusive { "came back" } else { "started playing" });
             }
             if let Some(why) = kill_now {
+                crate::gamemute::release(pid);
                 super::kill_tree(pid);
                 let _ = game.wait();
                 break why;
@@ -2892,6 +2958,7 @@ fn run_game(jobs: Shared, id: u32, dir: PathBuf, lock: String, eta: u64, timeout
             }
             if stopping.is_none() && log_says_stopping(&latest, started) {
                 stopping = Some(Instant::now());
+                crate::gamemute::release(pid); // still alive: give its sessions back before it goes
             }
             let hung_on_exit = stopping.is_some_and(|t| t.elapsed() > Duration::from_secs(30));
             if entered.is_none() && watch.events.iter().any(|e| e["event"] == "inWorld" || e["event"] == "terrainReady") {
@@ -2901,7 +2968,8 @@ fn run_game(jobs: Shared, id: u32, dir: PathBuf, lock: String, eta: u64, timeout
                 if t.elapsed() > Duration::from_secs(c + QUIT_GRACE) {
                     let v = screenshot(pid, &runs, id, "overtime", (prism::timeline::now_ms() - click_ms) as f64 / 1000.0);
                     update(&jobs, id, |j| j.shots.push(v));
-                    super::kill_tree(pid);
+                    crate::gamemute::release(pid);
+                super::kill_tree(pid);
                     let _ = game.wait();
                     break format!("{OVERTIME}: killed {c} s after reaching the world (the cap for every non-perf run; split longer work into several runs)");
                 }
@@ -2910,6 +2978,7 @@ fn run_game(jobs: Shared, id: u32, dir: PathBuf, lock: String, eta: u64, timeout
                 let v = screenshot(pid, &runs, id, if hung_on_exit { "hung on exit" } else { "overtime" },
                     (prism::timeline::now_ms() - click_ms) as f64 / 1000.0);
                 update(&jobs, id, |j| j.shots.push(v));
+                crate::gamemute::release(pid);
                 super::kill_tree(pid);
                 let _ = game.wait();
                 break if hung_on_exit { "killed: still alive 30 s after Stopping!".into() } else { format!("{OVERTIME}: killed at its {timeout} s limit") };
@@ -2918,7 +2987,8 @@ fn run_game(jobs: Shared, id: u32, dir: PathBuf, lock: String, eta: u64, timeout
         };
         watching.store(false, std::sync::atomic::Ordering::Relaxed);
         run_live.store(false, std::sync::atomic::Ordering::Relaxed);
-        TEST_PIDS.lock().expect("test pids").remove(&pid);
+        drop(pid_guard);
+        std::thread::spawn(|| crate::gamemute::sweep(|p| TEST_PIDS.lock().is_ok_and(|t| t.contains(&p)))); // the play java is never left muted
         if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(runs.join(format!("{id}.cmd.txt"))) {
             let _ = writeln!(f, "# focus taken back: {} time(s) over {} window(s)", retakes.values().sum::<u32>(), retakes.len());
         }
@@ -3463,6 +3533,11 @@ fn native_resolution() -> Option<(u32, u32)> {
 const FOCUS_GUARD: Duration = Duration::from_secs(180);
 /// Every running test game: one test's window is never "the user's window" to give the focus back to, or two runs
 /// hand it to each other forever.
+/// Takes a bench game out of TEST_PIDS when dropped.
+struct PidGuard(u32);
+impl Drop for PidGuard {
+    fn drop(&mut self) { if let Ok(mut t) = TEST_PIDS.lock() { t.remove(&self.0); } }
+}
 static TEST_PIDS: std::sync::LazyLock<Mutex<std::collections::HashSet<u32>>> = std::sync::LazyLock::new(Default::default);
 
 /// Gives each game window of `pid` the TEST title, again whenever the game writes its own (world join, screens): called
@@ -3732,3 +3807,29 @@ fn needs_download(e: String, what: &str) -> String {
     }
 }
 
+
+#[cfg(test)]
+mod mute_tests {
+    #[test]
+    fn fancymenu_volumes_go_to_zero() {
+        let dir = std::env::temp_dir().join(format!("obelisk-fm-{}", std::process::id()));
+        let c = dir.join("customization");
+        let _ = std::fs::create_dir_all(&c);
+        std::fs::write(c.join("a.txt"), "  volume = 1.0\n  media_volume = 1.0\nclick_sound_volume = 0.7\nname = loud\n").unwrap();
+        super::fancymenu_silent(&dir);
+        let t = std::fs::read_to_string(c.join("a.txt")).unwrap();
+        assert_eq!(t, "  volume = 0.0\n  media_volume = 0.0\nclick_sound_volume = 0.0\nname = loud\n");
+    }
+    #[test]
+    fn mute_copy_reaches_configured_defaults_and_fresh_copies() {
+        let dir = std::env::temp_dir().join(format!("obelisk-mute-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(dir.join("configureddefaults"));
+        std::fs::write(dir.join("configureddefaults").join("options.txt"), "soundCategory_master:0.5
+fov:0.0
+").unwrap();
+        super::mute_copy(&dir);
+        let d = std::fs::read_to_string(dir.join("configureddefaults").join("options.txt")).unwrap();
+        assert!(d.contains("soundCategory_master:0.0") && !d.contains("0.5") && d.contains("fov:0.0"), "{d}");
+        assert!(std::fs::read_to_string(dir.join("options.txt")).unwrap().contains("soundCategory_master:0.0"));
+    }
+}

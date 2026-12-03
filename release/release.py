@@ -83,10 +83,16 @@ def checks():
     tests = subprocess.run(['cargo', 'test', '--lib', '--quiet'], cwd=os.path.join(ROOT, 'core'), capture_output=True, text=True)
     if tests.returncode != 0:
         sys.exit(f'core tests failed:\n{(tests.stdout + tests.stderr)[-1500:]}')
-    npx = shutil.which('npx') or 'npx'
-    svelte = subprocess.run([npx, 'svelte-check', '--threshold', 'error', '--output', 'machine'], cwd=APP, capture_output=True, text=True)
+    npx = shutil.which('npx')
+    if not npx:
+        sys.exit('npx not found: install Node.js, then run npm ci in app/')
+    # A fresh checkout (the public copy) has no .svelte-kit/tsconfig.json until sync writes it; svelte-check fails without it.
+    sync = subprocess.run([npx, '--no', 'svelte-kit', 'sync'], cwd=APP, capture_output=True, text=True)
+    if sync.returncode != 0:
+        sys.exit(f'svelte-kit sync failed (run npm ci in app/ first?):\n{(sync.stdout + sync.stderr)[-1500:]}')
+    svelte = subprocess.run([npx, '--no', 'svelte-check', '--threshold', 'error', '--output', 'machine'], cwd=APP, capture_output=True, text=True)
     if svelte.returncode != 0:
-        sys.exit(f'svelte-check failed:\n{svelte.stdout[-1500:]}')
+        sys.exit(f'svelte-check failed:\n{(svelte.stdout + svelte.stderr)[-1500:]}')
 
 
 def smoke(exe):
