@@ -2198,9 +2198,11 @@ fn game_command(dir: &Path, extra: &[String]) -> Result<(String, Vec<String>), S
     }
     let copy = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     override_libraries(&mut cp, &copy_source(&copy).libraries, &lib)?;
-    // Forge's installer leaves its own version jar out (the vanilla launcher copies the game jar there): use the game's.
+    // The loader's own version jar, only when it exists. Never the plain game jar instead: both loaders' bootstrap
+    // turns every class path jar not on its ignoreList into a module, and 1.21.1.jar then clashes with minecraft
+    // ("Modules minecraft and _1._21._1 export package net.minecraft.client": every test launch died, 0.2.206-209).
     let own = format!("{install}/versions/{version}/{version}.jar");
-    cp.push(if Path::new(&own).is_file() { own } else { format!("{install}/versions/{mc}/{mc}.jar") });
+    if Path::new(&own).is_file() { cp.push(own); }
     let game_dir = dir.to_string_lossy().replace('\\', "/");
     let subs = [("${library_directory}", lib.clone()), ("${classpath_separator}", ";".into()), ("${version_name}", version.clone()),
         ("${natives_directory}", format!("{install}/natives/{version}")), ("${launcher_name}", "obelisk".into()),

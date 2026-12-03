@@ -387,7 +387,15 @@ impl Game<'_> {
         }
         if let Some(v) = step.get("record") {
             let label: String = v["label"].as_str().unwrap_or("rec").chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).take(40).collect();
-            let req = json!({ "op": "record", "seconds": v["seconds"].as_f64().unwrap_or(10.0).clamp(1.0, 30.0), "name": format!("{}-{label}", self.started) });
+            let mut req = json!({ "op": "record", "seconds": v["seconds"].as_f64().unwrap_or(10.0).clamp(1.0, 30.0), "name": format!("{}-{label}", self.started) });
+            // frames: "all" or N keeps every frame (every Nth) as 480x270 PNGs for the looks gate's flicker check; max caps them.
+            match &v["frames"] {
+                Value::Null => {}
+                Value::String(s) if s == "all" => req["frames"] = json!(1),
+                f if f.as_u64().is_some_and(|n| (1..=60).contains(&n)) => req["frames"] = f.clone(),
+                f => return Err(format!("record frames {f}: \"all\" or a number 1-60 (keep every Nth frame)")),
+            }
+            if let Some(m) = v["max"].as_u64() { req["max"] = json!(m.clamp(1, 1800)) }
             let during: Vec<Value> = v["during"].as_array().cloned().unwrap_or_default();
             if during.is_empty() { return self.ask(req) }
             // Recording while other steps run (fly a path, walk through a portal): artifacts that only show in motion.
