@@ -2017,6 +2017,12 @@ fn watch_launch(app: &tauri::AppHandle, id: &str, quiet: bool, before: &[isize])
     None
 }
 
+/// The X goes to the tray only on the main window and only when the setting is on.
+fn close_goes_to_tray(label: &str, setting: bool) -> bool { label == "main" && setting }
+
+/// The closeToTray setting as saved; missing means on (the default since the tray was added: the X keeps Obelisk running).
+fn close_to_tray_setting(saved: &serde_json::Value) -> bool { saved.get("closeToTray").and_then(|v| v.as_bool()).unwrap_or(true) }
+
 /// Move a window off-screen and out of the taskbar without hiding it.
 fn park_offscreen(h: isize) {
     #[link(name = "user32")]
@@ -2484,16 +2490,19 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             winplace::on_event(window, event);
+            // Only the X on the main window goes to the tray, and only with the setting on. Minimizing never hides
+            // anything (user, 12-04); a close that reaches here is logged so a stray one can be traced.
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let to_tray = settings_value(window.app_handle()).get("closeToTray").and_then(|v| v.as_bool()).unwrap_or(true);
-                if to_tray {
+                let to_tray = close_to_tray_setting(&settings_value(window.app_handle()));
+                if close_goes_to_tray(window.label(), to_tray) {
+                    errlog::record("window", &format!("close requested on {}: to the tray", window.label()));
                     api.prevent_close();
                     let _ = window.hide();
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
-            sandboxed, set_autostart, devmode::dev_unlock, devmode::dev_state, devmode::dev_set, devmode::dev_lock, devmode::dev_test_send, bridge::control_reply, mcp::ai_connect, mcp::ai_hookup_line, selfupdate::self_update_check, selfupdate::self_update_install, selfupdate::self_update_queued, selfupdate::startup_update, selfupdate::startup_done, selfupdate::whats_new, sound::jingle_preview, cues::cue_preview, sfx::ui_sfx, music::music_track, music::music_files, social::social_use, social::social_status, social::social_friends, social::social_conversations, social::social_history, social::social_send, social::social_request, social::social_invite, social::social_answer_invite, social::social_presence, datadir::data_dir_get, datadir::data_dir_set,
+            sandboxed, presence::screen_locked, set_autostart, devmode::dev_unlock, devmode::dev_state, devmode::dev_set, devmode::dev_lock, devmode::dev_test_send, bridge::control_reply, mcp::ai_connect, mcp::ai_hookup_line, selfupdate::self_update_check, selfupdate::self_update_install, selfupdate::self_update_queued, selfupdate::startup_update, selfupdate::startup_done, selfupdate::whats_new, sound::jingle_preview, cues::cue_preview, sfx::ui_sfx, music::music_track, music::music_files, social::social_use, social::social_status, social::social_friends, social::social_conversations, social::social_history, social::social_send, social::social_request, social::social_invite, social::social_answer_invite, social::social_presence, datadir::data_dir_get, datadir::data_dir_set,
             list_instances, instance_icon, set_instance_icon, list_content, watch::watch_content, content_icons, set_enabled, delete_content,
             list_worlds, list_screenshots, list_logs, read_log, reveal, launch, needed_by,
             mr_search, mr_tags, mr_project, mr_versions, active_account, mr_user, mr_org, resolve_url, mr_members, mr_installed, cf_installed, mr_install, install_check, import_pack, open_prism, prism_installed, prism_download,
@@ -2511,3 +2520,23 @@ pub fn run() {
         });
 }
 
+
+#[cfg(test)]
+mod close_tests {
+    use super::{close_goes_to_tray, close_to_tray_setting};
+
+    #[test]
+    fn only_the_main_window_goes_to_the_tray_and_only_when_asked() {
+        assert!(close_goes_to_tray("main", true));
+        assert!(!close_goes_to_tray("main", false));
+        assert!(!close_goes_to_tray("update", true));
+        assert!(!close_goes_to_tray("cf-notifications", true));
+    }
+
+    #[test]
+    fn setting_off_closes_and_missing_means_on() {
+        assert!(!close_to_tray_setting(&serde_json::json!({"closeToTray": false})));
+        assert!(close_to_tray_setting(&serde_json::json!({"closeToTray": true})));
+        assert!(close_to_tray_setting(&serde_json::json!({})));
+    }
+}

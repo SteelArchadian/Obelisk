@@ -83,6 +83,13 @@ function send(frame: HTMLIFrameElement, msg: object) {
 
 let listening = false;
 
+/** Pauses every embedded video (the screen locked). Nothing resumes by itself: the user presses play again. */
+export function pauseYouTube() {
+  for (const f of Array.from(document.querySelectorAll<HTMLIFrameElement>("iframe[data-yt]"))) {
+    send(f, { event: "command", func: "pauseVideo", args: [] });
+  }
+}
+
 /** Ask embedded players for state updates, apply the remembered volume, and remember changes. */
 export function wireYouTube(root: HTMLElement) {
   const frames = Array.from(root.querySelectorAll<HTMLIFrameElement>("iframe[data-yt]"));

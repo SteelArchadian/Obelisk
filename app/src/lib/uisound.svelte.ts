@@ -6,6 +6,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { settings, soundGain, soundSource, UI_SETS } from "./settings.svelte";
 import { app } from "./state.svelte";
+import { isLocked } from "./player.svelte";
 
 export type UiSound = "hover" | "click" | "open" | "close" | "tab";
 
@@ -51,7 +52,7 @@ const SETS: Record<string, Record<UiSound, Tone[]>> = {
 /** Plays one menu sound, if menu sounds are on and the window is in front (or the user is previewing in Settings).
  *  `source` is a menu style or a sound theme; by default the one settings pick for this kind. */
 export function uiSound(kind: UiSound, source = soundSource(kind), force = false) {
-  if (!force && (!settings.uiSounds.on || (settings.muteInactive && !document.hasFocus()))) return;
+  if (isLocked() || (!force && (!settings.uiSounds.on || (settings.muteInactive && !document.hasFocus())))) return;
   // Menu sounds sit a little under the other sounds at the same slider position.
   const gain = soundGain(settings.uiSounds.volume) * 0.6;
   if (UI_SETS.some((s) => s[0] === source)) playTones((SETS[source] ?? SETS.soft)[kind], gain);
@@ -132,7 +133,7 @@ const KEY_RATES = [1, 9 / 8, 5 / 4, 3 / 2, 5 / 3];
 /** One typing sound, if typing sounds are on and the window is in front (or the user is previewing in Settings).
  *  `source` is "tick" or a sound theme; by default the one settings pick. */
 export function typeSound(kind: TypeSound, key = "a", force = false, source = soundSource("type")) {
-  if (!force && (!settings.typingSounds.on || (settings.muteInactive && !document.hasFocus()))) return;
+  if (isLocked() || (!force && (!settings.typingSounds.on || (settings.muteInactive && !document.hasFocus())))) return;
   // Lighter still than the menu sounds: a keystroke is the most frequent sound there is.
   const gain = soundGain(settings.typingSounds.volume) * 0.4;
   if (["tick", "soft", "glass", "bubble"].includes(source)) return playTones(typeTones(kind, key, source), gain);

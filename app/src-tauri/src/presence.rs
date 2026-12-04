@@ -215,19 +215,32 @@ pub fn show(w: &tauri::WebviewWindow, asked: bool, min: bool) {
     }
 }
 
+/// Asked by the window as it starts, so it never begins in the wrong state.
+#[tauri::command]
+pub fn screen_locked() -> bool { locked() }
+
+/// The lock state is sent when it changes and repeated every 8th beat (2 s) for a window that missed it.
+fn should_emit(now: bool, was: bool, beat: u32) -> bool { now != was || beat % 8 == 0 }
+
 /// Tells the window when the screen locks and unlocks ("screen-locked"), so music and sounds stop while it's locked.
 pub fn watch_lock(app: tauri::AppHandle) {
     use tauri::Emitter;
     std::thread::spawn(move || {
         let mut was = false;
+        let mut beat = 0u32;
         loop {
             let now = locked();
-            if now != was {
+            // Also repeated every 2 s: a window that was still loading when the state changed (Obelisk started or updated
+            // while the screen was locked) would otherwise never hear it and play its music (user, 12-04).
+            beat += 1;
+            if should_emit(now, was, beat) {
+                if now != was { crate::errlog::record("presence", if now { "screen locked: sounds off" } else { "screen unlocked" }) }
                 was = now;
                 let _ = app.emit("screen-locked", now);
             }
             std::thread::sleep(Duration::from_millis(250));
-            if app.get_webview_window("main").is_none() { return }
+            // Runs for the life of the process: the window can be closed and made again (an update), and the lock must
+            // still be reported when it comes back.
         }
     });
 }
@@ -262,6 +275,15 @@ mod tests {
         assert!(!is_lock_window(Some("code.exe"), "Windows.UI.Core.CoreWindow"));
         assert!(is_lock_window(None, "Windows.UI.Core.CoreWindow"));
         assert!(!is_lock_window(None, "Chrome_WidgetWin_1"));
+    }
+    #[test]
+    fn lock_state_is_sent_on_change_and_repeated_every_two_seconds() {
+        assert!(should_emit(true, false, 1));
+        assert!(should_emit(false, true, 3));
+        assert!(!should_emit(true, true, 3));
+        assert!(!should_emit(false, false, 7));
+        assert!(should_emit(false, false, 8));
+        assert!(should_emit(true, true, 16));
     }
     #[test]
     fn never_inserted_after_a_topmost_window() {

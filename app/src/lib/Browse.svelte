@@ -351,7 +351,8 @@
   .link { background: none; border: 0; color: var(--accent); padding: 0 2px; }
   .error { background: var(--err-bg); color: var(--err-text); padding: 8px 12px; border-radius: 6px; margin-bottom: 8px; }
 
-  .results { flex: 1; overflow-y: auto; min-height: 0; padding-bottom: 20px; display: flex; flex-direction: column; gap: 8px; }
+  /* The scrollbar sits at the window edge, not inset by the page margin. */
+  .results { flex: 1; overflow-y: auto; min-height: 0; padding-bottom: 20px; margin-right: calc(var(--view-pad, 0px) * -1); padding-right: var(--view-pad, 0px); display: flex; flex-direction: column; gap: 8px; }
   .card { display: grid; grid-template-columns: 108px 1fr auto; gap: 16px; background: var(--panel); border-radius: 8px; padding: 10px 14px 10px 10px; content-visibility: auto; contain-intrinsic-size: auto 128px; }
   .card.compact { grid-template-columns: 44px 1fr auto; padding: 8px 14px 8px 8px; align-items: center; contain-intrinsic-size: auto 60px; }
   .icon { width: 108px; height: 108px; padding: 0; border: 0; border-radius: 6px; overflow: hidden; background: var(--panel-2); }

@@ -5,6 +5,7 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { settings, TRACKS, soundGain } from "./settings.svelte";
+import { pauseYouTube } from "./richtext";
 
 /** `files`: every file name in the user's music folder (for the shuffle's checkboxes). */
 export const music = $state({ paused: false, title: "", error: "", files: [] as string[] });
@@ -22,12 +23,25 @@ let fader: ReturnType<typeof setInterval> | undefined;
 const wanted = () => settings.music.on && !music.paused && shown && !locked && (!settings.muteInactive || focused);
 const name = (path: string) => path.split(/[\\/]/).pop()!.replace(/\.[^.]+$/, "");
 
+/** The screen is locked (kept current by the app); every sound of the window stays silent meanwhile. */
+export const isLocked = () => locked;
+
+/** The lock state changed (or was repeated): locking silences everything at once, music and embedded videos alike. */
+function setLocked(l: boolean) {
+  const was = locked;
+  locked = l;
+  if (l && !was) pauseYouTube();
+  sync();
+}
+
 /** Follows the window: focus for muting while inactive, and hidden in the tray (closed) means not open. */
 export function watchWindow() {
   const win = getCurrentWindow();
   const a = win.onFocusChanged(({ payload }) => { focused = payload; if (payload) shown = true; sync(); });
   const b = win.onCloseRequested(() => { if (settings.closeToTray) { shown = false; sync(); } });
-  const c = listen<boolean>("screen-locked", ({ payload }) => { locked = payload; sync(); });
+  const c = listen<boolean>("screen-locked", ({ payload }) => { setLocked(payload); });
+  // Asked outright too: an event sent while this page was still loading (an update or start with the screen locked) is lost.
+  invoke<boolean>("screen_locked").then(setLocked).catch(() => {});
   return () => { a.then((u) => u()); b.then((u) => u()); c.then((u) => u()); };
 }
 
@@ -81,6 +95,8 @@ function stop() {
 function fade(to: number) {
   clearInterval(fader);
   const a = audio!;
+  // Locked: no fade, silent and paused right now.
+  if (locked) { a.volume = 0; a.pause(); return; }
   // If the webview won't start sound before the user has touched the window, start on the first click instead.
   if (to > 0 && a.paused) a.play().catch((e) => {
     if (e?.name === "NotAllowedError") window.addEventListener("pointerdown", () => sync(), { once: true });
