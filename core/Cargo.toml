@@ -5,6 +5,10 @@ license = "GPL-3.0-only"
 edition = "2024"
 description = "Obelisk's Prism Launcher data layer (no UI)"
 
+[features]
+# The public build: no tester unlock and no bench paths.
+public = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

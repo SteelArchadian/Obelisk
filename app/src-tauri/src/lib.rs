@@ -29,6 +29,7 @@ mod presence;
 #[link(name = "resource", kind = "static", modifiers = "+whole-archive")]
 unsafe extern "C" {}
 mod gamemute;
+mod benchjava;
 
 /// The build stamp (`obelisk.exe --build-id`, used when publishing an update).
 pub fn build_id() -> &'static str {
@@ -1285,6 +1286,7 @@ async fn cf_download_window(app: tauri::AppHandle, page: String, download: Optio
     }
     // Made hidden, then shown in front only if the user is at Obelisk: a chat's mod install leaves their app in front.
     let w = b.build().map_err(|e| e.to_string())?;
+    presence::hold(&w);
     presence::show(&w, false, false);
     Ok(())
 }
@@ -1314,7 +1316,7 @@ async fn await_download(app: tauri::AppHandle, instance_id: String, job: serde_j
         let result = prism::curseforge::wait_for_download(&downloads, size, &sha1, &dir.join(&file_name), std::time::Duration::from_secs(900))
             .and_then(|_| {
                 if let Some(old) = replaces.filter(|o| *o != file_name) {
-                    prism::delete_content(&game, &folder, &old, |p| std::fs::remove_file(p).map_err(|e| e.to_string()))?;
+                    prism::delete_content(&game, &folder, &old, |p| trash::delete(p).map_err(|e| e.to_string()))?; // the old version to the Recycle Bin
                 }
                 let stem = file_name.trim_end_matches(".jar").trim_end_matches(".zip").replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "-");
                 std::fs::create_dir_all(dir.join(".index")).map_err(|e| e.to_string())?;
@@ -2224,34 +2226,44 @@ fn appdata_redirected() -> bool {
     found
 }
 
+/// `obelisk.exe --quiet-next`: leaves the note that makes the next start (within 5 s) a quiet one, for starts through
+/// explorer.exe, which drops arguments. Starts nothing itself. False (exit code 1) when the note couldn't be written.
+pub fn quiet_next() -> bool { presence::mark_quiet_start() }
+
+/// Is this argument the quiet flag (see presence.rs)?
+pub fn is_quiet_arg(a: &str) -> bool { presence::has_quiet_flag(["x".to_string(), a.to_string()]) }
+
 /// Started inside another app's sandbox (see `sandboxed`): start again through Explorer, which runs Obelisk as a
-/// normal desktop program, and let this copy end (true). Not twice in a row, should Explorer's start be redirected too.
+/// normal desktop program, and let this copy end (true). Not twice in a row: a copy Explorer started is that relaunch
+/// (should it be boxed too, it stays). Decided by parent, not by time, so two chats' starts close together (or a
+/// restart within a minute) both leave the sandbox (12-05 review: the second used to stay boxed, with no chat link).
 pub fn leave_sandbox() -> bool {
-    if !sandboxed() {
+    if !sandboxed() || presence::parent_is_explorer() {
         return false;
     }
-    let mark = std::env::temp_dir().join("obelisk-left-sandbox");
-    let recent = std::fs::metadata(&mark).and_then(|m| m.modified()).ok()
-        .and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() < 60);
     let Ok(exe) = std::env::current_exe() else { return false };
-    if recent {
-        return false;
-    }
-    let _ = std::fs::write(&mark, b"");
-    std::process::Command::new("explorer.exe").arg(&exe).spawn().is_ok()
+    // Explorer drops arguments, so the relaunch learns through the note that it is quiet. Always: a start from inside
+    // another app's sandbox is a chat's or tool's, never the user's click on Start, the taskbar or the desktop.
+    // The note is kept fresh until the relaunch takes it or is running (Explorer can be slow), for at most 10 s.
+    let since = std::time::Instant::now();
+    presence::quiet_start_held(|| std::process::Command::new("explorer.exe").arg(&exe).spawn().is_ok(),
+        || presence::obelisk_started_since(since.elapsed().as_secs() + 1), 10)
 }
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// Start Obelisk (in the tray) when Windows starts. Written directly (not by running reg.exe hidden,
 /// which antivirus heuristics read as malware setting up persistence).
+/// The start-up entry: in the tray, and never quiet (a start with Windows is not a chat's).
+fn autostart_command(exe: &std::path::Path) -> String { format!("\"{}\" --hidden", exe.display()) }
+
 #[tauri::command]
 fn set_autostart(on: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let (key, _) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(RUN_KEY)
         .map_err(|e| format!("Windows didn't accept the start-up entry: {e}"))?;
     if on {
-        key.set_value("Obelisk", &format!("\"{}\" --hidden", exe.display())).map_err(|e| format!("Windows didn't accept the start-up entry: {e}"))
+        key.set_value("Obelisk", &autostart_command(&exe)).map_err(|e| format!("Windows didn't accept the start-up entry: {e}"))
     } else {
         let _ = key.delete_value("Obelisk");
         Ok(())
@@ -2328,8 +2340,22 @@ pub fn run() {
         default_hook(info);
     }));
     tauri::Builder::default()
-        // A second start just brings the running Obelisk to the front.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app, presence::second_start_was_user())))
+        // A second start the user made brings the running Obelisk to the front. A quiet one (a chat's --quiet or
+        // --hidden, a --quiet-next note, the update relaunch) leaves the window exactly as it is: in the tray,
+        // minimized or behind. The user's own start (Start, taskbar, search, double-click: Explorer is its parent) is
+        // judged the user's in presence::note_start (r12 #4, user 12-04 "always opens in the taskbar"); any other is
+        // left alone and logged.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            let user = presence::second_start_was_user();
+            // Both notes are read (and cleared) every time; the quiet one wins over a still-fresh user note (r11 #6).
+            let noted_quiet = presence::second_start_was_quiet();
+            let quiet = noted_quiet || presence::has_quiet_flag(args.iter().cloned())
+                || args.iter().skip(1).any(|a| a.eq_ignore_ascii_case("--hidden") || a == "--after-update");
+            if quiet { return }
+            if user { return show_main(app, true) }
+            // r12 #4: not judged the user's (the second start logged why): left exactly as it is, never shown on a guess.
+            errlog::record("presence", "second start not the user's and not quiet: window left as it is");
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -2490,6 +2516,10 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             winplace::on_event(window, event);
+            // Silent the instant a window loses the focus (Alt+Tab to a game, Win+L), not up to a beat later.
+            if let tauri::WindowEvent::Focused(false) = event {
+                if let Some(w) = window.app_handle().get_webview_window(window.label()) { presence::quiet(&w) }
+            }
             // Only the X on the main window goes to the tray, and only with the setting on. Minimizing never hides
             // anything (user, 12-04); a close that reaches here is logged so a stray one can be traced.
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -2502,7 +2532,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            sandboxed, presence::screen_locked, set_autostart, devmode::dev_unlock, devmode::dev_state, devmode::dev_set, devmode::dev_lock, devmode::dev_test_send, bridge::control_reply, mcp::ai_connect, mcp::ai_hookup_line, selfupdate::self_update_check, selfupdate::self_update_install, selfupdate::self_update_queued, selfupdate::startup_update, selfupdate::startup_done, selfupdate::whats_new, sound::jingle_preview, cues::cue_preview, sfx::ui_sfx, music::music_track, music::music_files, social::social_use, social::social_status, social::social_friends, social::social_conversations, social::social_history, social::social_send, social::social_request, social::social_invite, social::social_answer_invite, social::social_presence, datadir::data_dir_get, datadir::data_dir_set,
+            sandboxed, presence::screen_locked, presence::sound_ok, set_autostart, devmode::dev_unlock, devmode::dev_state, devmode::dev_set, devmode::dev_lock, devmode::dev_test_send, bridge::control_reply, mcp::ai_connect, mcp::ai_hookup_line, selfupdate::self_update_check, selfupdate::self_update_install, selfupdate::self_update_queued, selfupdate::startup_update, selfupdate::startup_done, selfupdate::whats_new, sound::jingle_preview, cues::cue_preview, sfx::ui_sfx, music::music_track, music::music_files, social::social_use, social::social_status, social::social_friends, social::social_conversations, social::social_history, social::social_send, social::social_request, social::social_invite, social::social_answer_invite, social::social_presence, datadir::data_dir_get, datadir::data_dir_set,
             list_instances, instance_icon, set_instance_icon, list_content, watch::watch_content, content_icons, set_enabled, delete_content,
             list_worlds, list_screenshots, list_logs, read_log, reveal, launch, needed_by,
             mr_search, mr_tags, mr_project, mr_versions, active_account, mr_user, mr_org, resolve_url, mr_members, mr_installed, cf_installed, mr_install, install_check, import_pack, open_prism, prism_installed, prism_download,
@@ -2523,7 +2553,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod close_tests {
-    use super::{close_goes_to_tray, close_to_tray_setting};
+    use super::{autostart_command, close_goes_to_tray, close_to_tray_setting, is_quiet_arg};
 
     #[test]
     fn only_the_main_window_goes_to_the_tray_and_only_when_asked() {
@@ -2538,5 +2568,13 @@ mod close_tests {
         assert!(!close_to_tray_setting(&serde_json::json!({"closeToTray": false})));
         assert!(close_to_tray_setting(&serde_json::json!({"closeToTray": true})));
         assert!(close_to_tray_setting(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn the_start_up_entry_is_hidden_and_never_quiet() {
+        let c = autostart_command(std::path::Path::new(r"D:\Apps\Obelisk\obelisk.exe"));
+        assert!(c.ends_with("--hidden"));
+        assert!(!c.to_lowercase().contains("quiet"));
+        assert!(!is_quiet_arg("--hidden") && is_quiet_arg("--Quiet"));
     }
 }

@@ -4,6 +4,7 @@ import { app, toast, toastError, pushOverlay, type PendingInstall } from "./stat
 import { cfToHit, curseforgeDownload, manualDownload } from "./cf";
 import { recheck, updatesFor } from "./updates.svelte";
 import { clearFits } from "./fitcheck.svelte";
+import { whenAudible } from "./player.svelte";
 
 let tagsPromise: Promise<Tags> | null = null;
 /** Modrinth tags (categories, loaders, versions) fetched once per session. */
@@ -172,9 +173,12 @@ export async function install(p: PendingInstall): Promise<boolean> {
       }
       // The mod says it doesn't work with something in the pack: the player decides.
       if (!msg.startsWith("confirm: ")) throw e;
+      // Asked only once the user is back at Obelisk: the prompt (and its warning sound) never comes up over another app.
+      await whenAudible();
       const go = await ask(`${msg.slice(9)}\n\nInstall it anyway? It may crash the game.`,{ title: `Install ${hit.title}?`, kind: "warning", okLabel: "Install anyway", cancelLabel: "Cancel" });
       if (!go) return false;
-      names = await api.install(app.target.id, { ...req, force: true }, p.world);
+      // Into the pack the user started with, even if they've picked another one meanwhile.
+      names = await api.install(target.id, { ...req, force: true }, p.world);
     }
     const extra = names.length > 1 ? ` (+ required: ${names.slice(1).join(", ")})` : "";
     toast(`Installed ${names[0]} into ${into}${extra}.`);

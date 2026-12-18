@@ -910,6 +910,9 @@ Function .onInstSuccess
     ${GetOptions} $CMDLINE "/R" $R0
     ${IfNot} ${Errors}
       ${GetOptions} $CMDLINE "/ARGS" $R0
+      ; The new version knows this start is the installer's own, never the user's (12-05 review r8 #14; r13: every
+      ; silent or passive /R relaunch, update or not, since nobody clicked it)
+      StrCpy $R0 "$R0 --after-update"
       nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$R0"
     ${EndIf}
   ${EndIf}

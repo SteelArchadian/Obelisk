@@ -82,6 +82,8 @@ fn round(copy: &str, dir: &Path, mut st: Value, jobs: &Shared) -> Result<Value, 
     run["disable_mods"] = json!(disabled);
     run["copy"] = json!(copy);
     run["background"] = json!(true);
+    // A bisect is many rounds: T0 queue-skip is for one proof run, never for every round (T0 review 12-05 #5).
+    if let Some(o) = run.as_object_mut() { o.remove("priority"); o.remove("reason"); }
     let r = c::game_test(&run, jobs)?;
     let n = st["round"].as_u64().unwrap_or(0) + 1;
     st["round"] = json!(n);

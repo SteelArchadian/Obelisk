@@ -11,7 +11,9 @@ use std::sync::{mpsc, LazyLock, Mutex};
 use std::time::Duration;
 use tauri::Emitter;
 
-const SOURCES: &[&str] = &[include_str!("lib.rs"), include_str!("datadir.rs"), include_str!("selfupdate.rs"), include_str!("mcp.rs")];
+/// Reduced to doc comments, attributes and signatures at build time (build.rs digest_sources): no source bodies in the exe.
+const SOURCES: &[&str] = &[include_str!(concat!(env!("OUT_DIR"), "/sources/lib.rs")), include_str!(concat!(env!("OUT_DIR"), "/sources/datadir.rs")),
+    include_str!(concat!(env!("OUT_DIR"), "/sources/selfupdate.rs")), include_str!(concat!(env!("OUT_DIR"), "/sources/mcp.rs"))];
 
 /// Never run for an assistant: secrets, accounts, deletes that can't be undone, and letting in a file Obelisk blocked.
 const DENY: &[&str] = &["set_cf_key", "logout_account", "switch_account", "remove_pack", "remove_trash", "control_reply", "ai_connect", "share_allow_held"];

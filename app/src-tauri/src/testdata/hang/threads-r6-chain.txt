@@ -1,0 +1,92 @@
+2026-12-05 19:58:54
+Full thread dump OpenJDK 64-Bit Server VM (21.0.7+6-LTS mixed mode):
+
+"Render thread" #2 [2] daemon prio=5 os_prio=0 cpu=5000.00ms elapsed=100.00s tid=0x1 nid=2 waiting for monitor entry  [0x1]
+   java.lang.Thread.State: BLOCKED (on object monitor)
+	at com.example.cache.Registry.get(Registry.java:20)
+	- waiting to lock <0x00000000aaaa> (a com.example.cache.Registry)
+	at net.minecraft.client.Minecraft.tick(Minecraft.java:1800)
+	at net.minecraft.client.Minecraft.runTick(Minecraft.java:1220)
+	at net.minecraft.client.Minecraft.run(Minecraft.java:807)
+	at net.minecraft.client.main.Main.main(Main.java:230)
+
+"Mid-Thread" #40 [40] daemon prio=5 os_prio=0 cpu=2.00ms elapsed=100.00s tid=0x1 nid=40 waiting for monitor entry  [0x1]
+   java.lang.Thread.State: BLOCKED (on object monitor)
+	at com.example.net.Cache.put(Cache.java:10)
+	- waiting to lock <0x00000000bbbb> (a com.example.net.Store)
+	at com.example.cache.Registry.flush(Registry.java:30)
+	- locked <0x00000000aaaa> (a com.example.cache.Registry)
+	at java.lang.Thread.run(java.base@21.0.7/Thread.java:1583)
+
+"Spinner" #41 [41] daemon prio=5 os_prio=0 cpu=0.00ms elapsed=100.00s tid=0x1 nid=41 runnable  [0x1]
+   java.lang.Thread.State: RUNNABLE
+	at com.example.net.Store.compact(Store.java:300)
+	- locked <0x00000000bbbb> (a com.example.net.Store)
+	at java.lang.Thread.run(java.base@21.0.7/Thread.java:1583)
+
+JNI global refs: 10, weak refs: 0
+
+
+
+==== next sample ====
+
+2026-12-05 19:58:54
+Full thread dump OpenJDK 64-Bit Server VM (21.0.7+6-LTS mixed mode):
+
+"Render thread" #2 [2] daemon prio=5 os_prio=0 cpu=5000.00ms elapsed=101.50s tid=0x1 nid=2 waiting for monitor entry  [0x1]
+   java.lang.Thread.State: BLOCKED (on object monitor)
+	at com.example.cache.Registry.get(Registry.java:20)
+	- waiting to lock <0x00000000aaaa> (a com.example.cache.Registry)
+	at net.minecraft.client.Minecraft.tick(Minecraft.java:1800)
+	at net.minecraft.client.Minecraft.runTick(Minecraft.java:1220)
+	at net.minecraft.client.Minecraft.run(Minecraft.java:807)
+	at net.minecraft.client.main.Main.main(Main.java:230)
+
+"Mid-Thread" #40 [40] daemon prio=5 os_prio=0 cpu=2.00ms elapsed=101.50s tid=0x1 nid=40 waiting for monitor entry  [0x1]
+   java.lang.Thread.State: BLOCKED (on object monitor)
+	at com.example.net.Cache.put(Cache.java:10)
+	- waiting to lock <0x00000000bbbb> (a com.example.net.Store)
+	at com.example.cache.Registry.flush(Registry.java:30)
+	- locked <0x00000000aaaa> (a com.example.cache.Registry)
+	at java.lang.Thread.run(java.base@21.0.7/Thread.java:1583)
+
+"Spinner" #41 [41] daemon prio=5 os_prio=0 cpu=1500.00ms elapsed=101.50s tid=0x1 nid=41 runnable  [0x1]
+   java.lang.Thread.State: RUNNABLE
+	at com.example.net.Store.compact(Store.java:300)
+	- locked <0x00000000bbbb> (a com.example.net.Store)
+	at java.lang.Thread.run(java.base@21.0.7/Thread.java:1583)
+
+JNI global refs: 10, weak refs: 0
+
+
+
+==== next sample ====
+
+2026-12-05 19:58:54
+Full thread dump OpenJDK 64-Bit Server VM (21.0.7+6-LTS mixed mode):
+
+"Render thread" #2 [2] daemon prio=5 os_prio=0 cpu=5000.00ms elapsed=103.00s tid=0x1 nid=2 waiting for monitor entry  [0x1]
+   java.lang.Thread.State: BLOCKED (on object monitor)
+	at com.example.cache.Registry.get(Registry.java:20)
+	- waiting to lock <0x00000000aaaa> (a com.example.cache.Registry)
+	at net.minecraft.client.Minecraft.tick(Minecraft.java:1800)
+	at net.minecraft.client.Minecraft.runTick(Minecraft.java:1220)
+	at net.minecraft.client.Minecraft.run(Minecraft.java:807)
+	at net.minecraft.client.main.Main.main(Main.java:230)
+
+"Mid-Thread" #40 [40] daemon prio=5 os_prio=0 cpu=2.00ms elapsed=103.00s tid=0x1 nid=40 waiting for monitor entry  [0x1]
+   java.lang.Thread.State: BLOCKED (on object monitor)
+	at com.example.net.Cache.put(Cache.java:10)
+	- waiting to lock <0x00000000bbbb> (a com.example.net.Store)
+	at com.example.cache.Registry.flush(Registry.java:30)
+	- locked <0x00000000aaaa> (a com.example.cache.Registry)
+	at java.lang.Thread.run(java.base@21.0.7/Thread.java:1583)
+
+"Spinner" #41 [41] daemon prio=5 os_prio=0 cpu=3000.00ms elapsed=103.00s tid=0x1 nid=41 runnable  [0x1]
+   java.lang.Thread.State: RUNNABLE
+	at com.example.net.Store.compact(Store.java:300)
+	- locked <0x00000000bbbb> (a com.example.net.Store)
+	at java.lang.Thread.run(java.base@21.0.7/Thread.java:1583)
+
+JNI global refs: 10, weak refs: 0
+

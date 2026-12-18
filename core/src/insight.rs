@@ -19,16 +19,27 @@ pub struct Index {
     /// "dev.chill.shaderengine" → (display name, file); prefixes shared by two jars are dropped.
     packages: HashMap<String, (String, String)>,
     pub ids: Vec<String>,
+    /// lowercase mod id -> the jar that provides it (ids only, never display names).
+    pub id_file: HashMap<String, String>,
+    /// lowercase mod id -> a turned-off "*.jar.disabled" file that would provide it.
+    pub disabled: HashMap<String, String>,
+    /// "net.mehvahdjukaar.polytone" -> "polytone": the first two, three and four package words of a turned-on jar's
+    /// classes -> that jar's main mod id (lowercase). A key two jars share maps to "" (ambiguous: name no one).
+    pub pkg_id: HashMap<String, String>,
+    /// lowercase mod id -> its display name.
+    pub id_name: HashMap<String, String>,
 }
 
 impl Index {
     pub fn build(game: &Path) -> Index {
         let mut ix = Index::default();
         let mut pkg_owner: HashMap<String, Option<(String, String)>> = HashMap::new();
+        let mut pkg_main: HashMap<String, Option<String>> = HashMap::new();
         let Ok(entries) = fs::read_dir(game.join("mods")) else { return ix };
         for e in entries.flatten() {
             let file = e.file_name().to_string_lossy().into_owned();
-            if !file.ends_with(".jar") {
+            let off = file.ends_with(".jar.disabled");
+            if !file.ends_with(".jar") && !off {
                 continue;
             }
             let Ok(f) = fs::File::open(e.path()) else { continue };
@@ -60,7 +71,18 @@ impl Index {
                     }
                 }
             }
-            let Some((_, main_name)) = mods.first().cloned() else { continue };
+            let Some((main_id, main_name)) = mods.first().cloned() else { continue };
+            let main_id = main_id.to_lowercase();
+            if off {
+                for (id, _) in &mods {
+                    ix.disabled.entry(id.to_lowercase()).or_insert(file.clone());
+                }
+                continue;
+            }
+            for (id, name) in &mods {
+                ix.id_file.entry(id.to_lowercase()).or_insert(file.clone());
+                ix.id_name.entry(id.to_lowercase()).or_insert(name.clone());
+            }
             for (id, name) in &mods {
                 ix.ids.push(id.to_lowercase());
                 ix.names.entry(id.to_lowercase()).or_insert((name.clone(), file.clone()));
@@ -73,17 +95,22 @@ impl Index {
                     continue;
                 }
                 let parts: Vec<&str> = n.split('/').collect();
-                if parts.len() < 4 {
-                    continue;
-                }
-                let p = parts[..3].join(".");
-                if seen.insert(p.clone()) {
-                    let owner = (main_name.clone(), file.clone());
-                    pkg_owner.entry(p).and_modify(|o| if o.as_ref() != Some(&owner) { *o = None }).or_insert(Some(owner));
+                let pk = &parts[..parts.len() - 1];
+                for depth in 2..=pk.len().min(4) {
+                    let p = pk[..depth].join(".");
+                    if !seen.insert(p.clone()) {
+                        continue;
+                    }
+                    pkg_main.entry(p.clone()).and_modify(|o| if o.as_deref() != Some(main_id.as_str()) { *o = None }).or_insert(Some(main_id.clone()));
+                    if depth == 3 {
+                        let owner = (main_name.clone(), file.clone());
+                        pkg_owner.entry(p).and_modify(|o| if o.as_ref() != Some(&owner) { *o = None }).or_insert(Some(owner));
+                    }
                 }
             }
         }
         ix.packages = pkg_owner.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect();
+        ix.pkg_id = pkg_main.into_iter().map(|(k, v)| (k, v.unwrap_or_default())).collect();
         ix
     }
 
@@ -241,6 +268,7 @@ pub fn apply_knowledge(d: &mut Diagnosis, kind: &str, text: &str, ix: &Index) {
             action: if !r.action.is_empty() { r.action.clone() } else if !target.is_empty() && r.severity == "critical" { "disable".into() } else { String::new() },
             target: if r.action.is_empty() { target } else { String::new() },
             lines: matching_lines(text, r.any.iter().chain(&r.all)),
+            needs: Vec::new(),
         });
         let _ = &r.id;
     }
@@ -544,6 +572,7 @@ pub fn enrich(d: &mut Diagnosis, kind: &str, text: &str, ix: &Index) {
             action: if m.file.is_empty() { String::new() } else { "page".into() },
             target: m.file.clone(),
             lines: tl.steps.iter().filter(|s| s.who == m.who).flat_map(|s| [format!("{:.1} s wait:", s.seconds), s.before.clone(), s.after.clone()]).collect(),
+            needs: Vec::new(),
         });
     }
     d.excerpt = lines;

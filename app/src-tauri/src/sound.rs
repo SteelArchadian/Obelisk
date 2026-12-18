@@ -13,17 +13,16 @@ pub const JINGLES: [(&str, fn() -> Vec<f32>); 5] =
     [("found-it", found_it), ("dewdrop-pair", dewdrop_pair), ("hop", hop), ("chirp-warm", chirp_warm), ("bubbles", bubbles)];
 
 /// Plays the jingle the user picked, after an update installed. Settings keys `updateJingle` (an id, "random" or "off")
-/// and `jingleVolume` (0-100, default 50). With "mute when Obelisk isn't the active window" on, it waits up to 15 s for
-/// the window to come to the front (a fresh start may not have focus yet), and stays silent if it never does.
+/// and `jingleVolume` (0-100, default 50). It waits up to 15 s for the window to come to the front (a fresh start may
+/// not have focus yet), and stays silent if it never does.
 pub fn update_jingle(app: &tauri::AppHandle) {
     let s = crate::settings_value(app);
     let choice = s.get("updateJingle").and_then(|v| v.as_str()).unwrap_or("off").to_string(); // staged: silent until the user picks one
     let Some(pcm) = pick(&choice) else { return };
     let volume = gain(s.get("jingleVolume").and_then(|v| v.as_f64()).unwrap_or(50.0));
-    let app = app.clone();
     std::thread::spawn(move || {
         for _ in 0..60 {
-            if !muted_now(&app, &crate::settings_value(&app)) { return play(&scale(pcm, volume)) }
+            if !muted_now() { return play(&scale(pcm, volume)) }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
     });
@@ -33,6 +32,7 @@ pub fn update_jingle(app: &tauri::AppHandle) {
 #[tauri::command]
 pub fn jingle_preview(app: tauri::AppHandle, name: String) -> Result<(), String> {
     let pcm = pick(&name).ok_or_else(|| format!("No jingle called \"{name}\""))?;
+    if muted_now() { return Err(QUIET.into()) }
     let volume = gain(crate::settings_value(&app).get("jingleVolume").and_then(|v| v.as_f64()).unwrap_or(50.0));
     std::thread::spawn(move || play(&scale(pcm, volume)));
     Ok(())
@@ -48,13 +48,33 @@ pub(crate) fn scale(pcm: Vec<f32>, gain: f32) -> Vec<f32> {
     pcm.into_iter().map(|v| v * gain).collect()
 }
 
-/// Whether Obelisk's sounds should hold back right now: setting `muteInactive` (default on) while another window is in
-/// front; and always while the screen is locked.
-pub(crate) fn muted_now(app: &tauri::AppHandle, settings: &serde_json::Value) -> bool {
-    use tauri::Manager;
-    crate::presence::locked() || settings.get("muteInactive").and_then(|v| v.as_bool()).unwrap_or(true)
-        && !app.get_webview_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false)
+/// Whether Obelisk's sounds should hold back right now: always, unless one of its windows is the window in front and
+/// the screen is unlocked (user, 12-05: no setting turns this off).
+pub(crate) fn muted_now() -> bool { !crate::presence::audible() }
+
+/// Why a preview stayed silent (a chat asked through the control API while the user isn't at Obelisk).
+pub(crate) const QUIET: &str = "Obelisk stays silent unless it is the window in front and the screen is unlocked";
+
+#[cfg(windows)]
+#[link(name = "winmm")]
+unsafe extern "system" { fn PlaySoundW(sound: *const u8, module: isize, flags: u32) -> i32; }
+
+/// The WAV playing now (or last), kept alive while Windows plays it from memory in the background.
+#[cfg(windows)]
+static PLAYING: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+
+/// Cuts off a sound the app is playing (Obelisk stopped being the window in front, or the screen locked). Returns at
+/// once: the sound plays in the background, so stopping it never waits for it to end.
+#[cfg(windows)]
+pub(crate) fn stop() {
+    let mut cur = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
+    if cur.is_none() { return }
+    unsafe { PlaySoundW(std::ptr::null(), 0, 0) };
+    *cur = None;
 }
+
+#[cfg(not(windows))]
+pub(crate) fn stop() {}
 
 fn pick(choice: &str) -> Option<Vec<f32>> {
     let synth = match choice {
@@ -85,12 +105,15 @@ pub fn wav(pcm: &[f32]) -> Vec<u8> {
 
 #[cfg(windows)]
 pub(crate) fn play(pcm: &[f32]) {
-    #[link(name = "winmm")]
-    unsafe extern "system" { fn PlaySoundW(sound: *const u8, module: isize, flags: u32) -> i32; }
     let wav = wav(pcm);
-    // SND_MEMORY | SND_NODEFAULT, played to the end on this thread (the buffer has to live that long). A newer sound
-    // cuts this one short, so pressing preview again just restarts.
-    unsafe { PlaySoundW(wav.as_ptr(), 0, 0x0004 | 0x0002) };
+    let mut cur = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
+    // Checked again at the last moment: never a sound while Obelisk isn't in front or the screen is locked.
+    if muted_now() { return }
+    // SND_MEMORY | SND_NODEFAULT | SND_ASYNC: plays in the background from the buffer kept in PLAYING, so stop() can cut
+    // it off at once. The one playing is stopped first, before its buffer goes, so a newer sound replaces it.
+    unsafe { PlaySoundW(std::ptr::null(), 0, 0) };
+    let wav = cur.insert(wav);
+    unsafe { PlaySoundW(wav.as_ptr(), 0, 0x0004 | 0x0002 | 0x0001) };
 }
 
 #[cfg(not(windows))]

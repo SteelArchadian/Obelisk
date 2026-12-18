@@ -1,8 +1,9 @@
 // Background music (Settings → Sound, on by default): Obelisk's own original tracks (music.rs renders them) or the
-// user's own files from a folder they pick. Plays only while the window is active (unless "mute when Obelisk isn't the
-// active window" is off), and fades in and out instead of cutting. MusicButton.svelte (the note on the left rail) pauses it.
+// user's own files from a folder they pick. Plays only while Obelisk is the window in front and the screen is
+// unlocked (the app says so: "sound-ok"; no setting turns this off, user 12-05). Fades in; cuts out at once, no tail. MusicButton.svelte (the note on the left rail) pauses it.
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { listen } from "@tauri-apps/api/event";
 import { settings, TRACKS, soundGain } from "./settings.svelte";
 import { pauseYouTube } from "./richtext";
@@ -14,17 +15,33 @@ let audio: HTMLAudioElement | null = null;
 let list: { url: string; title: string }[] = [];
 let at = 0;
 let loaded = "";
-let focused = typeof document !== "undefined" && document.hasFocus();
+// Silent until the app has said otherwise: a page that loads behind another window or on a locked screen stays quiet.
+let audible = false;
 let shown = true;
-let locked = false;
+let locked = true;
 let fader: ReturnType<typeof setInterval> | undefined;
 
-// Never while the screen is locked, whatever the setting (user, 12-03).
-const wanted = () => settings.music.on && !music.paused && shown && !locked && (!settings.muteInactive || focused);
+// Never unless Obelisk is the window in front with the screen unlocked, whatever the settings (user, 12-03, 12-05).
+const wanted = () => settings.music.on && !music.paused && shown && audible && !locked;
 const name = (path: string) => path.split(/[\\/]/).pop()!.replace(/\.[^.]+$/, "");
 
-/** The screen is locked (kept current by the app); every sound of the window stays silent meanwhile. */
-export const isLocked = () => locked;
+/** Whether the window may make a sound now: Obelisk in front and the screen unlocked (kept current by the app). */
+export const isAudible = () => audible && !locked;
+
+/** Resolves once the window may sound (in front, screen unlocked): a native prompt with a warning sound waits for it. */
+export function whenAudible(): Promise<void> {
+  return new Promise((done) => {
+    const check = () => (isAudible() ? done() : setTimeout(check, 500));
+    check();
+  });
+}
+
+/** Sound allowed or not (repeated every few seconds by the app). */
+function setAudible(ok: boolean) {
+  if (ok === audible) return;
+  audible = ok;
+  sync();
+}
 
 /** The lock state changed (or was repeated): locking silences everything at once, music and embedded videos alike. */
 function setLocked(l: boolean) {
@@ -34,15 +51,18 @@ function setLocked(l: boolean) {
   sync();
 }
 
-/** Follows the window: focus for muting while inactive, and hidden in the tray (closed) means not open. */
+/** Follows the window and the app: whether sound is allowed ("sound-ok"), the lock, and hidden in the tray (closed). */
 export function watchWindow() {
   const win = getCurrentWindow();
-  const a = win.onFocusChanged(({ payload }) => { focused = payload; if (payload) shown = true; sync(); });
+  const a = win.onFocusChanged(({ payload }) => { if (payload) shown = true; sync(); });
   const b = win.onCloseRequested(() => { if (settings.closeToTray) { shown = false; sync(); } });
   const c = listen<boolean>("screen-locked", ({ payload }) => { setLocked(payload); });
   // Asked outright too: an event sent while this page was still loading (an update or start with the screen locked) is lost.
+  // Sent to this window only: another Obelisk window in front (the update splash, a sign-in page) doesn't let it sound.
+  const d = getCurrentWebviewWindow().listen<boolean>("sound-ok", ({ payload }) => { setAudible(payload); });
   invoke<boolean>("screen_locked").then(setLocked).catch(() => {});
-  return () => { a.then((u) => u()); b.then((u) => u()); c.then((u) => u()); };
+  invoke<boolean>("sound_ok").then(setAudible).catch(() => {});
+  return () => { a.then((u) => u()); b.then((u) => u()); c.then((u) => u()); d.then((u) => u()); };
 }
 
 /** Brings the player in line with the settings and the window: loads what to play, then fades in or out. */
@@ -91,12 +111,12 @@ function stop() {
   music.title = "";
 }
 
-/** Glides the volume to `to` over about half a second; at 0 the music pauses (so it resumes where it was). */
+/** Glides the volume up to `to` over about half a second; to 0 it stops at once and pauses (so it resumes where it was):
+ *  nothing trails on once Obelisk stops being the window in front. */
 function fade(to: number) {
   clearInterval(fader);
   const a = audio!;
-  // Locked: no fade, silent and paused right now.
-  if (locked) { a.volume = 0; a.pause(); return; }
+  if (to === 0 || !isAudible()) { a.volume = 0; a.pause(); return; }
   // If the webview won't start sound before the user has touched the window, start on the first click instead.
   if (to > 0 && a.paused) a.play().catch((e) => {
     if (e?.name === "NotAllowedError") window.addEventListener("pointerdown", () => sync(), { once: true });

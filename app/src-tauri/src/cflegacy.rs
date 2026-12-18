@@ -153,9 +153,8 @@ pub fn refresh(app: &tauri::AppHandle, read: Vec<String>) {
             false
         })
         .build();
-    if built.is_err() {
-        return;
-    }
+    let Ok(built) = built else { return };
+    crate::presence::hold(&built);
     let a = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(TIMEOUT_SECS)).await;

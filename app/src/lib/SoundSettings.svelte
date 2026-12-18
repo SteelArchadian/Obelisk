@@ -115,8 +115,7 @@
 
 <div class="sound">
   <h1>Sound</h1>
-  <label class="row-check top"><input type="checkbox" bind:checked={settings.muteInactive} onchange={saveSettings} /> Mute when Obelisk isn't the active window
-    <small class="muted">Music, the update sound, alerts and menu sounds all hold back while another window is in front.</small></label>
+  <p class="muted">Obelisk is silent unless it's the window in front and your screen is unlocked: music, the update sound, alerts, menu sounds and videos all hold back.</p>
 
   <div class="tabs" role="tablist" aria-label="Sound">
     {#each TABS as [id, label, ic] (id)}
@@ -328,7 +327,6 @@
   h2 { font-size: 16px; margin: 0; }
   .muted { color: var(--muted); font-weight: 400; }
   .row-check { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .top small { flex-basis: 100%; padding-left: 24px; }
 
   .tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); align-self: flex-start; max-width: 100%; }
   .tabs button { display: inline-flex; align-items: center; gap: 7px; padding: 7px 14px; border: 0; border-radius: 7px; background: none; color: var(--muted); font: inherit; }

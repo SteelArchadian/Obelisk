@@ -54,8 +54,6 @@ type Settings = {
   /** Background music (player.svelte.ts): Obelisk's own tracks (one of TRACKS or "all", the shuffle) or the user's own
    *  folder. The shuffle leaves out the track ids in `skip` and the file names in `skipFiles` (all left out: all play). */
   music: { on: boolean; source: "obelisk" | "mine"; track: string; folder: string; volume: number; skip: string[]; skipFiles: string[] };
-  /** Every Obelisk sound (music, update sound, alerts, menu sounds) holds back while another window is in front. */
-  muteInactive: boolean;
   /** The social alert sounds (cues.rs): ids in `muted` stay silent; Do Not Disturb lets only invites through. */
   cues: { on: boolean; volume: number; dnd: boolean; muted: string[] };
   /** Menu clicks, hover ticks and open/close sounds (uisound.svelte.ts), in one of UI_SETS. */
@@ -147,7 +145,6 @@ const DEFAULTS: Settings = {
   updateJingle: "off", // staged: none plays until the user picks the update sound (user, 2026-11-06)
   jingleVolume: 50,
   music: { on: true, source: "obelisk", track: "all", folder: "", volume: 50, skip: [], skipFiles: [] },
-  muteInactive: true,
   cues: { on: true, volume: 50, dnd: false, muted: [] },
   uiSounds: { on: true, volume: 50, set: "soft" },
   soundTheme: "classic",
@@ -170,7 +167,7 @@ export async function loadSettings() {
     // The volume scale changed: take the new sound defaults once, keeping only the user's music folder.
     const { source, folder } = settings.music;
     settings.music = { ...DEFAULTS.music, source: folder ? source : "obelisk", folder };
-    Object.assign(settings, { jingleVolume: 50, muteInactive: true, soundScale: 2 });
+    Object.assign(settings, { jingleVolume: 50, soundScale: 2 });
     settings.cues.volume = 50;
   }
   delete (settings.music as { focusOnly?: boolean }).focusOnly;

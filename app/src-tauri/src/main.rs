@@ -22,8 +22,14 @@ fn main() {
         }
         return;
     }
+    // A chat that must start Obelisk through explorer.exe (which drops arguments) says so first: the next start is quiet.
+    if std::env::args().nth(1).is_some_and(|a| a.eq_ignore_ascii_case("--quiet-next")) {
+        std::process::exit(if obelisk_lib::quiet_next() { 0 } else { 1 });
+    }
     // Obelisk's window must see the real AppData (Prism's config, its modpacks), not another app's private copy.
-    if !std::env::args().any(|a| a.starts_with("--")) && obelisk_lib::leave_sandbox() {
+    // Every start that opens the window leaves the sandbox, whatever its options (a boxed Obelisk has no chat link);
+    // only the print-and-exit options below stay.
+    if !std::env::args().skip(1).any(|a| a == "--build-id") && obelisk_lib::leave_sandbox() {
         return;
     }
     if std::env::args().any(|a| a == "--build-id") {

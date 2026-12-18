@@ -125,6 +125,46 @@ def smoke(exe):
     print(f'smoke ok: build {bid.stdout.strip()}, {len(tools)} tools')
 
 
+def remap_flags():
+    """Paths cargo bakes into panics and debug info: map the user profile, cargo/rustup homes, repo and C:\\mcw to neutral names."""
+    home = os.path.expanduser('~')
+    pairs = [(os.path.join(home, '.cargo'), '/cargo'), (os.path.join(home, '.rustup'), '/rustup'),
+             (ROOT, '/obelisk'), (home, '/home'), ('C:\\mcw', '/mcw')]
+    flags = []
+    for src, dst in pairs:
+        for form in dict.fromkeys((src, src.replace('\\', '/'))):
+            flags.append(f'--remap-path-prefix={form}={dst}')
+    return ' '.join(flags)
+
+
+def private_scan(exe):
+    """Fail if the exe carries the Windows user name or C:\\mcw (ASCII or UTF-16, any case)."""
+    data = open(exe, 'rb').read()
+    low = data.lower()
+    user = os.path.basename(os.path.expanduser('~'))
+    needles = {'\\' + user.lower(): 'the Windows user name', '/' + user.lower(): 'the Windows user name', 'c:\\mcw': 'C:\\mcw', 'c:/mcw': 'C:/mcw',
+               'underling': 'Underling', 'd:/modding': 'D:/Modding', 'd:\\modding': 'D:\\Modding', 'overseer': 'Overseer'}
+    bad = []
+    for word, what in needles.items():
+        for enc in ('ascii', 'utf-16-le'):
+            n = low.count(word.encode(enc))
+            if n:
+                bad.append(f'{what} x{n} ({enc})')
+    if bad:
+        sys.exit(f'private-string scan failed on {exe}: ' + ', '.join(bad))
+    print('private-string scan ok: no user name, no C:\\mcw')
+
+
+def public_tools_ok(exe):
+    """The public build must not carry the bench/release tools' text (their definitions are left out of that build)."""
+    data = open(exe, 'rb').read()
+    marks = [b'jumps to the head of the bench queue', b'JDK patch jar from', b'New test copy (in', b'test-exceptions']
+    found = [m.decode() for m in marks if m in data]
+    if found:
+        sys.exit(f'public build still carries bench tool text: {found}')
+    print('public tool set ok: bench tool text absent')
+
+
 def commit(version, notes):
     subprocess.run(['git', 'add', '-A'], cwd=ROOT, check=True)
     subprocess.run(['git', 'commit', '-q', '-m', f'{version}: {notes}'], cwd=ROOT, check=True)
@@ -150,7 +190,7 @@ def main():
     if named:
         sys.exit('release notes are public: describe the change without naming mods or packs. Named: ' + ', '.join(named))
     version = version or next_version()
-    if not re.fullmatch(r'\d+\.\d+\.\d+', version):
+    if not re.fullmatch(r'\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?', version):
         sys.exit(f'not a version: {version}')
     out = os.path.join(HERE, version)
     if os.path.exists(out):
@@ -161,16 +201,23 @@ def main():
     if not os.path.isfile(key):
         sys.exit(f'no signing key at {key}')
     set_version(version)
-    env = dict(os.environ, TAURI_SIGNING_PRIVATE_KEY=key, TAURI_SIGNING_PRIVATE_KEY_PASSWORD='')
+    public = '--public' in args  # GitHub installers: public tool set only, paths remapped, exe scanned
+    env = dict(os.environ, TAURI_SIGNING_PRIVATE_KEY=key, TAURI_SIGNING_PRIVATE_KEY_PASSWORD='',
+               RUSTFLAGS=(os.environ.get('RUSTFLAGS', '') + ' ' + remap_flags()).strip())
+    extra = ['--features', 'public'] if public else []
     log = os.path.join(os.environ.get('TEMP', HERE), f'obelisk-build-{version}.log')
     print(f'building {version} (log: {log})')
     with open(log, 'w', encoding='utf-8') as f:
         npx = shutil.which('npx') or 'npx'
-        code = subprocess.run([npx, 'tauri', 'build'], cwd=APP, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
+        code = subprocess.run([npx, 'tauri', 'build'] + extra, cwd=APP, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
     if code != 0:
         sys.exit(f'build failed (exit {code}); see {log}')
 
-    smoke(os.path.join(TAURI, 'target', 'release', 'obelisk.exe'))
+    built = os.path.join(TAURI, 'target', 'release', 'obelisk.exe')
+    smoke(built)
+    if public:
+        private_scan(built)
+        public_tools_ok(built)
     nsis = os.path.join(TAURI, 'target', 'release', 'bundle', 'nsis')
     setup = f'Obelisk_{version}_x64-setup.exe'
     for name in (setup, setup + '.sig'):

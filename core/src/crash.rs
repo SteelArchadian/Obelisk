@@ -31,6 +31,8 @@ pub struct Finding {
     pub target: String,
     /// The lines of the file behind this finding (for copying just this issue).
     pub lines: Vec<String>,
+    /// Mod ids this finding says to get (missing or too old), so the page can link each one.
+    pub needs: Vec<String>,
 }
 
 #[derive(Serialize, Debug, Clone, PartialEq, Default)]
@@ -64,6 +66,26 @@ pub struct Diagnosis {
     /// Logs: error lines grouped by the mod they belong to (known-harmless ones are in `noise`).
     pub error_groups: Vec<crate::insight::ErrorGroup>,
     pub noise: Vec<crate::insight::NoiseGroup>,
+    /// Mods a card links (Finding.needs) that are installed, id -> display name: their button says "Update <name>".
+    pub installed: HashMap<String, String>,
+}
+
+/// "crash-reports/crash-2026-11-22_04.45.30-fml.txt" -> that local time, in Unix ms.
+fn name_time_ms(rel: &str) -> Option<u64> {
+    let name = rel.rsplit(['/', '\\']).next()?;
+    let s = name.strip_prefix("crash-")?.get(..19)?.as_bytes();
+    // Exactly "YYYY-MM-DD_HH.MM.SS".
+    let shape = s.iter().enumerate().all(|(i, c)| match i {
+        4 | 7 => *c == b'-',
+        10 => *c == b'_',
+        13 | 16 => *c == b'.',
+        _ => c.is_ascii_digit(),
+    });
+    if !shape { return None; }
+    let n = |a: usize, b: usize| std::str::from_utf8(&s[a..b]).ok()?.parse::<i64>().ok();
+    let (y, mo, d, h, mi, se) = (n(0, 4)?, n(5, 7)?, n(8, 10)?, n(11, 13)?, n(14, 16)?, n(17, 19)?);
+    if !(2009..=2200).contains(&y) || !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 59 { return None; }
+    u64::try_from(crate::timeline::local_to_unix_ms(y, mo, d, h, mi, se)?).ok()
 }
 
 fn modified_ms(p: &Path) -> u64 {
@@ -124,9 +146,25 @@ pub fn diagnose(game: &Path, rel: &str) -> Result<Diagnosis, String> {
     let text = String::from_utf8_lossy(&bytes[..bytes.len().min(16 * 1024 * 1024)]).into_owned();
     let mods = mod_files(game);
     let kind = if rel.starts_with("hs_err") { "jvm" } else if rel.starts_with("logs/") { "log" } else { "crash" };
-    let mut d = analyze(kind, &text, &mods);
     let ix = crate::insight::Index::build(game);
+    // Jars added after the crash were installed to fix it: the card says so instead of offering them again.
+    // The time in the report's name is when it crashed; the file's date moves when the file is copied.
+    // A file date that agrees with the name within ten minutes is the exact one (it has milliseconds).
+    let file_ms = modified_ms(&path);
+    let crash_ms = match name_time_ms(rel) {
+        Some(n) if file_ms.abs_diff(n) > 10 * 60_000 => n,
+        _ => file_ms,
+    };
+    let newer = ix.id_file.values().filter(|f| crash_ms > 0 && modified_ms(&game.join("mods").join(f)) > crash_ms + 1000).cloned().collect();
+    let have = Have { ids: ix.id_file.clone(), disabled: ix.disabled.clone(), newer, pkgs: ix.pkg_id.clone(), names: ix.id_name.clone() };
+    let mut d = analyze_with(kind, &text, &mods, &have);
     crate::insight::enrich(&mut d, kind, &text, &ix);
+    // The knowledge base can add a critical card after the headline was set from a dependency card.
+    if let Some(c) = d.findings.iter().find(|x| x.severity == "critical") {
+        if d.headline == "Already in Mods now" || d.headline.contains("couldn't find what") {
+            d.headline = c.title.clone();
+        }
+    }
     display_names(&mut d, &ix);
     d.file = rel.to_string();
     d.kind = kind.into();
@@ -204,8 +242,98 @@ pub fn ran(s: &Suspect) -> bool {
     s.reason == RAN || s.reason == RAN_MIXIN
 }
 
+/// Ids that are the game or the loader, never a mod to download.
+const GAME_IDS: [&str; 9] = ["minecraft", "neoforge", "forge", "fml", "javafml", "java", "fabricloader", "fabric-loader", "quilt_loader"];
+
 /// The analysis itself (no file access), so it can be tested on text.
 pub fn analyze(kind: &str, text: &str, mods: &HashMap<String, String>) -> Diagnosis {
+    analyze_with(kind, text, mods, &Have::default())
+}
+
+/// Forge and NeoForge "Failure message:" wordings that name a mod which failed by itself (Forge 47, NeoForge 21).
+const FAILED: [&str; 6] = [" has failed to load correctly", " encountered an error during", " encountered an error while dispatching",
+    " encountered an error processing deferred work", " has class loading errors", " has failed"];
+
+/// The mod a "Failure message:" names: (display name, id), the id empty when the line gives none ("Baz has class
+/// loading errors"). NeoForge mixin lines read "Mixin application of X from Name (id) has failed". `neo`: the report
+/// is NeoForge's, whose class-loading wording carries the id (FML 4: "{name} ({id}) has class loading errors").
+fn failed_mod(rest: &str, neo: bool) -> Option<(String, String)> {
+    // "File mods\x.jar ..." lines are about a file, never a mod that failed by itself.
+    if rest.trim_start().starts_with("File ") {
+        let low = rest.to_lowercase();
+        if [".jar", ".zip", " is not a ", " is a ", "unrecognized"].iter().any(|w| low.contains(w)) { return None }
+    }
+    // The wording must end a word: "has class loading errors.jar is not a valid mod file" is a file name.
+    let (cut, phrase) = FAILED.iter().filter_map(|p| rest.find(p).map(|i| (i, *p)))
+        .filter(|(i, p)| { let a = &rest[i + p.len()..]; a.is_empty() || a.starts_with(char::is_whitespace) || a.trim_start_matches(['.', ':', ',']).trim().is_empty() })
+        // At the same place the longer wording wins (" has failed to load correctly" over " has failed").
+        .min_by_key(|(i, p)| (*i, std::cmp::Reverse(p.len())))?;
+    let mut who = rest[..cut].trim();
+    if let Some(m) = who.strip_prefix("Mixin application of ") {
+        // The mixin part has no spaces, so the first " from " ends it ("Tales from the Crypt" stays whole).
+        who = m.split_once(" from ")?.1.trim();
+    } else if phrase == " has failed" {
+        return None;
+    }
+    // Forge 47's "{name} has class loading errors" gives no id: "Embeddium (sodium)" is all name. NeoForge's gives one.
+    if phrase == " has class loading errors" && !neo {
+        return (!who.is_empty()).then(|| (who.to_string(), String::new()));
+    }
+    // A trailing "(id)" is an id only when it looks like a mod id: "Archers (RPG Series)" and "Addon (1.20.1)" are names.
+    let looks_id = |i: &str| i.starts_with(|c: char| c.is_ascii_lowercase()) && i.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    let (name, id) = match who.rsplit_once(" (") {
+        Some((n, i)) if i.ends_with(')') && looks_id(&i[..i.len() - 1]) => (n.trim(), &i[..i.len() - 1]),
+        _ => (who, ""),
+    };
+    (!name.is_empty()).then(|| (name.to_string(), id.to_string()))
+}
+
+/// A Maven range as people read it: "[2.0,)" -> "2.0 or newer", "[1.0,2.0)" -> "1.0 up to (not including) 2.0".
+/// Anything else is kept as it is.
+fn human_range(r: &str) -> String {
+    let t = r.trim();
+    let (Some(open), Some(close)) = (t.chars().next(), t.chars().last()) else { return r.to_string() };
+    if t.len() < 2 || !"[(".contains(open) || !"])".contains(close) { return r.to_string() }
+    let inner = &t[1..t.len() - 1];
+    if inner.contains(['[', '(', ']', ')']) { return r.to_string() }
+    match inner.split_once(',') {
+        None if open == '[' && close == ']' && !inner.trim().is_empty() => inner.trim().to_string(),
+        Some((lo, hi)) if !hi.contains(',') => {
+            let (lo, hi) = (lo.trim(), hi.trim());
+            let (lo_in, hi_in) = (open == '[', close == ']');
+            match (lo.is_empty(), hi.is_empty()) {
+                (false, true) => if lo_in { format!("{lo} or newer") } else { format!("newer than {lo}") },
+                (true, false) => if hi_in { format!("{hi} or older") } else { format!("older than {hi}") },
+                (false, false) => match (lo_in, hi_in) {
+                    (true, true) => format!("{lo} to {hi}"),
+                    (true, false) => format!("{lo} up to (not including) {hi}"),
+                    (false, true) => format!("newer than {lo}, up to {hi}"),
+                    (false, false) => format!("newer than {lo} and older than {hi}"),
+                },
+                (true, true) => "any version".into(),
+            }
+        }
+        _ => r.to_string(),
+    }
+}
+
+/// What the mods folder holds, by lowercase mod id (from the jars' own metadata).
+#[derive(Default, Debug)]
+pub struct Have {
+    /// id -> the jar that provides it.
+    pub ids: HashMap<String, String>,
+    /// id -> a turned-off "*.jar.disabled" file.
+    pub disabled: HashMap<String, String>,
+    /// Jars added after the crash.
+    pub newer: std::collections::HashSet<String>,
+    /// First two, three and four package words of a turned-on jar's classes -> its mod id; "" when two jars share
+    /// the key (insight::Index::pkg_id).
+    pub pkgs: HashMap<String, String>,
+    /// mod id -> display name.
+    pub names: HashMap<String, String>,
+}
+
+pub fn analyze_with(kind: &str, text: &str, mods: &HashMap<String, String>, have: &Have) -> Diagnosis {
     let mut d = Diagnosis::default();
     if text.trim().is_empty() {
         d.headline = "This file is empty".into();
@@ -441,18 +569,112 @@ pub fn analyze(kind: &str, text: &str, mods: &HashMap<String, String>) -> Diagno
         }
     }
 
-    // Missing or wrong dependencies (NeoForge format).
+    // "File mods\X.jar is a Fabric mod and cannot be loaded" is NeoForge's normal note in every pack that runs Fabric
+    // mods through Sinytra Connector (Connector loads them itself), so it is only a problem when Connector is absent,
+    // or when Connector's one-time safety check stopped them (Odyssey 2026-12-05: flow's mixins failed, so sounds and
+    // fog asked for mru, which was installed as mru-...-fabric.jar).
+    let fabric_blocked: Vec<String> = lines.iter()
+        .filter_map(|l| l.split("Failure message: File ").nth(1)?.strip_suffix(" is a Fabric mod and cannot be loaded").map(|p| p.trim().rsplit(['\\', '/']).next().unwrap_or("").to_string()))
+        .filter(|f| !f.is_empty())
+        .collect();
+    let is_blocked = |file: &str| fabric_blocked.iter().any(|b| b.eq_ignore_ascii_case(file));
+    let safeguard = lower.contains("connector cannot guarantee a stable environment");
+    // Fabric crash reports name the "connector_loader" service; Connector's own id sits in a nested jar.
+    let connector_on = safeguard || have.ids.contains_key("connector") || lower.contains("connector_loader");
+    // The file that provides a mod id. Connector writes Fabric ids with "_" where the mod's own id has "-".
+    let norm = |s: &str| s.to_ascii_lowercase().replace('-', "_");
+    let find = |m: &HashMap<String, String>, id: &str| -> Option<String> {
+        let n = norm(id);
+        m.get(&id.to_ascii_lowercase()).or_else(|| m.iter().find(|(k, _)| norm(k) == n).map(|(_, v)| v)).cloned()
+    };
+    if safeguard {
+        let culprits: Vec<String> = lines.iter()
+            .filter_map(|l| l.trim().strip_prefix("Mod file ")?.strip_suffix(" has failing mixins:").map(|s| s.trim().to_string()))
+            .collect();
+        let who = if culprits.is_empty() { "a Fabric mod".to_string() } else { culprits.join(", ") };
+        let stopped = match fabric_blocked.len() { 0 => "the Fabric mods".to_string(), 1 => "1 Fabric mod".to_string(), n => format!("{n} Fabric mods") };
+        f.push(Finding {
+            severity: "critical".into(),
+            title: "Connector's safety check stopped the Fabric mods this time".into(),
+            detail: format!("Connector found failing mixins in {who}, so it stopped {stopped} from loading for this one start. Mods that need them then report them as missing, even though they're installed."),
+            fix: if culprits.is_empty() { "Start the game again: Connector only stops once. If it crashes the same way again, update or disable the Fabric mod named in the log.".into() }
+                 else { format!("Start the game again: Connector only stops once. If it crashes the same way again, disable {who} (or update it).") },
+            action: if culprits.len() == 1 { "disable".into() } else { String::new() },
+            target: if culprits.len() == 1 { culprits[0].clone() } else { String::new() },
+            lines: lines.iter().filter(|l| l.contains("failing mixins") || l.contains("incompatible Fabric mod")).map(|l| l.trim().to_string()).collect(),
+            ..Default::default()
+        });
+    } else if !fabric_blocked.is_empty() && !connector_on {
+        let n = fabric_blocked.len();
+        f.push(Finding {
+            severity: "critical".into(),
+            title: if n == 1 { "1 Fabric mod couldn't load".into() } else { format!("{n} Fabric mods couldn't load") },
+            detail: format!("NeoForge can't load Fabric mods on its own: {}. Sinytra Connector (with Forgified Fabric API) runs them.", fabric_blocked.join(", ")),
+            fix: "Install Sinytra Connector and Forgified Fabric API, or use NeoForge versions of those mods.".into(),
+            ..Default::default()
+        });
+    }
+
+    // Missing or wrong dependencies. `missing` = really absent or the wrong version (each gets a link to get it);
+    // `stalled` = installed, but stopped above, so there is nothing to get.
     let mut missing: Vec<String> = Vec::new();
+    let mut stalled: Vec<String> = Vec::new();
+    let mut since: Vec<String> = Vec::new();
+    let mut needs: Vec<String> = Vec::new();
+    let mut note = |by: &str, id: &str, range: &str, now: Option<&str>| {
+        let range = &human_range(range);
+        let want = if range.trim().is_empty() { "the version it needs".to_string() } else { range.trim().to_string() };
+        let range = if range.is_empty() { String::new() } else { format!(" {range}") };
+        // Connector may write the loader's id with "_" or "-": compare both normalised.
+        let game = GAME_IDS.iter().any(|g| norm(g) == norm(id.trim()));
+        let (list, line, link) = match (now, find(&have.ids, id)) {
+            (Some(v), _) if id.eq_ignore_ascii_case("minecraft") =>
+                (&mut missing, format!("{by} needs Minecraft{range}, but this pack is on {v}. Get the {by} version made for {v}, or remove {by}."), false),
+            (Some(v), _) if game => (&mut missing, format!("{by} needs {id}{range}, but {v} is installed. Update {id}, or get an older {by}."), false),
+            // The wrong version was replaced after the crash: nothing to get again.
+            (Some(v), Some(file)) if have.newer.contains(&file) =>
+                (&mut since, format!("{by} needs {id}{range}: {v} was installed then, and {file} was added after this crash. Start the game to check it's new enough."), false),
+            (Some(v), Some(file)) => match find(&have.disabled, id) {
+                Some(off) => (&mut missing, format!("{by} needs {id}{range}, but {v} is installed ({file}). A turned-off copy is also in Mods ({off}): if that one is {want}, turn it on and turn {file} off; otherwise update {id}."), true),
+                None => (&mut missing, format!("{by} needs {id}{range}, but {v} is installed. Update {id}."), true),
+            },
+            // No active jar has it now. It may still be inside another jar (nested libraries are not indexed), so only
+            // a turned-off copy is worth naming.
+            (Some(v), None) => match find(&have.disabled, id) {
+                Some(off) => (&mut missing, format!("{by} needs {id}{range}, but {v} was installed. A turned-off copy is in Mods ({off}): turn it on if it's {want}; otherwise get {id}{range}."), true),
+                None => (&mut missing, format!("{by} needs {id}{range}, but {v} is installed. Update {id}."), true),
+            },
+            (None, Some(file)) if have.newer.contains(&file) => (&mut since, format!("{by} needs {id}{range}: {file} was added after this crash"), false),
+            // With the per-file lines, only those Fabric jars were stopped; without them, any installed one may have been.
+            (None, Some(file)) if connector_on && (is_blocked(&file) || (safeguard && fabric_blocked.is_empty())) =>
+                (&mut stalled, format!("{by} needs {id}{range}: it's installed ({file}) but couldn't load this time"), false),
+            (None, Some(file)) if is_blocked(&file) =>
+                (&mut missing, format!("{by} needs {id}{range}: only the Fabric file is installed ({file}), which NeoForge can't load without Connector"), true),
+            // A jar that is in Mods yet didn't load (a Forge build, a broken file) crashes every time, so it stays critical.
+            // Turning a mod on keeps its old date, so the line also covers "put back since".
+            (None, Some(file)) => (&mut missing, format!("{by} needs {id}{range}: {file} is in Mods but didn't load. If you turned it on or put it back after this crash, start the game to check; otherwise get the build of {id} made for this loader."), false),
+            (None, None) => match find(&have.disabled, id) {
+                Some(file) => (&mut missing, format!("{by} needs {id}{range}: it's turned off ({file}). Turn it on in Mods."), false),
+                None => (&mut missing, format!("{by} needs {id}{range}, which isn't installed"), true),
+            },
+        };
+        if !list.contains(&line) {
+            list.push(line);
+        }
+        // The game and the loader are not mods to download.
+        let id = id.trim().to_ascii_lowercase();
+        if link && !game && !id.is_empty() && !needs.contains(&id) {
+            needs.push(id);
+        }
+    };
     for l in &lines {
         if let (Some(a), Some(b)) = (l.find("Mod ID: '"), l.find("Requested by: '")) {
             let id = l[a + 9..].split('\'').next().unwrap_or("");
             let by = l[b + 15..].split('\'').next().unwrap_or("");
             let expected = l.find("Expected range: '").map(|c| l[c + 17..].split('\'').next().unwrap_or("").to_string()).unwrap_or_default();
             let actual = l.find("Actual version: '").map(|c| l[c + 17..].split('\'').next().unwrap_or("").to_string()).unwrap_or_default();
-            let what = if actual.contains("MISSING") || actual.is_empty() { format!("{by} needs {id}, which isn't installed") } else { format!("{by} needs {id} {expected}, but {actual} is installed") };
-            if !missing.contains(&what) {
-                missing.push(what);
-            }
+            let absent = actual.contains("MISSING") || actual.is_empty();
+            note(by, id, &expected, if absent { None } else { Some(actual.as_str()) });
         }
     }
     // NeoForge 21: "Failure message: Mod aquamirae requires fragmentum 5.3.0 or above" then "Currently, fragmentum is 5.2.0".
@@ -461,21 +683,77 @@ pub fn analyze(kind: &str, text: &str, mods: &HashMap<String, String>) -> Diagno
         let Some((by, need)) = rest.split_once(" requires ") else { continue };
         let id = need.split_whitespace().next().unwrap_or("");
         let range = need[id.len()..].trim();
-        let now = lines.get(i + 1).and_then(|n| n.trim().strip_prefix(&format!("Currently, {id} is "))).map(str::trim);
-        let what = match now {
-            Some(v) if !v.contains("not installed") => format!("{by} needs {id} {range}, but {v} is installed. Update {id}."),
-            _ => format!("{by} needs {id} {range}, which isn't installed"),
-        };
-        if !missing.contains(&what) {
-            missing.push(what);
+        let now = lines.get(i + 1).and_then(|n| n.trim().strip_prefix(&format!("Currently, {id} is "))).map(str::trim).filter(|v| !v.contains("not installed"));
+        note(by, id, range, now);
+    }
+    // A dependency line explains the crash even when it isn't critical: the "X crashed the game" guesses stay out.
+    // A mod that itself failed while loading is still named.
+    // Forge 1.20 and NeoForge 21 wordings.
+    let mut failed: Vec<(String, String)> = Vec::new();
+    // Only FML 3+ (NeoForge for 1.20.5 and later) writes "{name} ({id}) has class loading errors"; NeoForge for
+    // 1.20.2-1.20.4 and Forge 47 give no id. Unsure = no id: a missing Disable beats one aimed at the wrong mod.
+    let neo = lower.contains("net.neoforged") && lower.split("minecraft version: ").nth(1).is_some_and(|v| {
+        let mut p = v.split(|c: char| !c.is_ascii_digit()).map(|n| n.parse::<u32>().unwrap_or(0));
+        let (a, b, c) = (p.next().unwrap_or(0), p.next().unwrap_or(0), p.next().unwrap_or(0));
+        a == 1 && (b, c) >= (20, 5) || a > 1
+    });
+    for l in &lines {
+        let Some(rest) = l.split("Failure message: ").nth(1) else { continue };
+        // One entry per mod: a later line that gives the id fills it in ("Baz has class loading errors", then
+        // "Baz (baz) has failed to load correctly"). Two mods sharing a name but not an id stay two lines.
+        let Some((name, id)) = failed_mod(rest, neo) else { continue };
+        match failed.iter_mut().find(|(n, i)| *n == name && (i.is_empty() || id.is_empty() || *i == id)) {
+            Some(e) => if e.1.is_empty() { e.1 = id },
+            None => failed.push((name, id)),
         }
     }
+    let mod_failed = !failed.is_empty() || lower.contains("exceptionininitializererror");
+    let deps_explained = (!since.is_empty() || !stalled.is_empty()) && !mod_failed;
+    // Name a mod that failed by itself next to dependency lines (the stack guess would miss it). It goes below a truly
+    // missing dependency, the likelier cause.
+    let failed_card = (!failed.is_empty() && (!since.is_empty() || !stalled.is_empty() || !missing.is_empty())).then(|| {
+        let (name, id) = &failed[0];
+        let file = if id.is_empty() { String::new() } else { find(&have.ids, id).unwrap_or_default() };
+        Finding {
+            severity: "critical".into(),
+            title: format!("{name} failed while loading"),
+            detail: failed.iter().map(|(n, i)| if i.is_empty() { format!("{n} failed while the game was loading mods.") }
+                else { format!("{n} ({i}) failed while the game was loading mods.") }).collect::<Vec<_>>().join("\n"),
+            fix: format!("Update {name}, or disable it to see whether the game starts. If that helps, report the crash (this file) to {name}'s author."),
+            action: if file.is_empty() { String::new() } else { "disable".into() },
+            target: file,
+            ..Default::default()
+        }
+    });
+    let critical_above = !missing.is_empty() || failed_card.is_some() || f.iter().any(|x| x.severity == "critical");
     if !missing.is_empty() {
         f.push(Finding {
             severity: "critical".into(),
             title: if missing.len() == 1 { "A mod is missing something it needs".into() } else { format!("{} mods are missing things they need", missing.len()) },
             detail: missing.join("\n"),
-            fix: "Install the missing mods (or the right versions) from Browse, or remove the mod that needs them.".into(),
+            fix: if needs.is_empty() { "Do what each line says, or remove the mod that needs it.".into() }
+                 else { "Click a missing mod below to open its page and install it, or remove the mod that needs it.".into() },
+            needs,
+            ..Default::default()
+        });
+    }
+    f.extend(failed_card);
+    if !stalled.is_empty() {
+        f.push(Finding {
+            severity: "warning".into(),
+            title: if stalled.len() == 1 { "A mod couldn't find what it needs this time".into() } else { format!("{} mods couldn't find what they need this time", stalled.len()) },
+            detail: stalled.join("\n"),
+            fix: if critical_above { "Nothing to install: fix the problem above and start the game again.".into() }
+                 else { "Nothing to install: they're in Mods but were held back this time. Start the game again.".into() },
+            ..Default::default()
+        });
+    }
+    if !since.is_empty() {
+        f.push(Finding {
+            severity: "info".into(),
+            title: "Already in Mods now".into(),
+            detail: since.join("\n"),
+            fix: "Nothing to get for these: start the game to check.".into(),
             ..Default::default()
         });
     }
@@ -516,6 +794,7 @@ pub fn analyze(kind: &str, text: &str, mods: &HashMap<String, String>) -> Diagno
             action: if owner.is_some() { "page".into() } else { String::new() },
             target: owner.and_then(|o| d.suspects.iter().find(|s| s.mod_id == o).map(|s| s.file_name.clone())).unwrap_or_default(),
             lines: mixin_fail.clone(),
+            needs: Vec::new(),
         });
     }
     if lower.contains("a single server tick took") || lower.contains("serverhangwatchdog") {
@@ -617,7 +896,7 @@ pub fn analyze(kind: &str, text: &str, mods: &HashMap<String, String>) -> Diagno
     }
 
     // A generic "this mod crashed" finding when nothing more specific explains it.
-    if kind == "crash" && f.iter().all(|x| x.severity != "critical") && game_threw {
+    if kind == "crash" && !deps_explained && f.iter().all(|x| x.severity != "critical") && game_threw {
         f.push(Finding {
             severity: "critical".into(),
             title: "The crash happened in Minecraft's own code".into(),
@@ -632,16 +911,40 @@ pub fn analyze(kind: &str, text: &str, mods: &HashMap<String, String>) -> Diagno
             ..Default::default()
         });
     }
-    if kind == "crash" && f.iter().all(|x| x.severity != "critical") {
+    if kind == "crash" && !deps_explained && f.iter().all(|x| x.severity != "critical") {
         if let Some(s) = &top {
             let name = pretty(&s.mod_id);
-            let (detail, fix) = match missing_part(&d.error, &frames) {
-                Some((owner, part, class)) if owner == s.mod_id => (
+            // Mods a version mismatch says to get: the crashing mod (its page says which version of the other it needs)
+            // and the other mod, each a link (user, 2026-12-05: "If it asks for mods, it should link them").
+            let mut get: Vec<String> = Vec::new();
+            // The NoSuch* error is often a "Caused by:" under an event-bus or loading exception.
+            let nosuch = |l: &&str| l.contains("NoSuchMethodError") || l.contains("NoSuchFieldError");
+            // Only the error's own cause chain, never a NoSuch* from another section of the report (review 3, N9).
+            let cause = if nosuch(&d.error.as_str()) { d.error.clone() } else {
+                let chain = lines.iter().position(|l| l.trim() == d.error.trim()).map(|s| &lines[s + 1..]).unwrap_or(&[]);
+                chain.iter().map(|l| l.trim())
+                    .take_while(|l| l.starts_with("at ") || l.starts_with("Caused by: ") || l.starts_with("...") || l.starts_with("Suppressed: "))
+                    .filter_map(|l| l.strip_prefix("Caused by: ")).find(nosuch).unwrap_or(&d.error).to_string()
+            };
+            let (detail, fix) = match missing_part(&cause, &frames, have) {
+                Some((owner, part, class)) if flat(&owner) == flat(&s.mod_id) => (
                     format!("{name} tried to use a part of itself ({part}, in {class}) that isn't there. The mod's file is probably damaged or only half updated."),
                     format!("Reinstall {name} (remove it, then add it again from Browse). If that doesn't help, report the crash (this file) to {name}'s author."),
                 ),
+                Some((owner, part, class)) if owner.is_empty() => (
+                    format!("{name} tried to use a part of another mod ({part}, in {class}) that isn't in the version installed. \
+                        That almost always means {name} was made for a different version of that mod: the two don't fit together."),
+                    format!("Update {name} first; its page says which mods and versions it needs. If it's already up to date, disable {name} until they match."),
+                ),
                 Some((owner, part, class)) => {
-                    let other = if owner.is_empty() { "another mod".to_string() } else { pretty(&owner) };
+                    let other = match owner.as_str() {
+                        "minecraft" => "Minecraft".to_string(), "neoforge" => "NeoForge".to_string(), "forge" => "Forge".to_string(),
+                        o => have.names.get(o).cloned().unwrap_or_else(|| pretty(o)),
+                    };
+                    get.push(s.mod_id.clone());
+                    if !LOADERS.contains(&owner.as_str()) {
+                        get.push(owner.clone());
+                    }
                     (format!("{name} tried to use a part of {other} ({part}, in {class}) that the installed {other} doesn't have. \
                         That almost always means {name} was made for a different version of {other}: the two don't fit together."),
                      format!("Update {name} first; its page says which {other} version it needs. If it's already up to date, install the {other} version it asks for, or disable {name} until they match."))
@@ -654,12 +957,20 @@ pub fn analyze(kind: &str, text: &str, mods: &HashMap<String, String>) -> Diagno
             f.push(Finding {
                 severity: "critical".into(),
                 title: format!("{name} crashed the game"),
-                detail, fix,
+                detail, fix, needs: get,
                 action: "disable".into(), target: s.file_name.clone(), ..Default::default()
             });
         }
     }
     d.headline = headline(kind, &f, &desc, top.as_ref());
+    // A dependency-only crash is headed by what the card says about it, not by a mod in the stack.
+    if deps_explained && f.iter().all(|x| x.severity != "critical") {
+        if let Some(x) = f.iter().find(|x| x.title == "Already in Mods now" || x.title.contains("couldn't find what")) {
+            d.headline = x.title.clone();
+        }
+    }
+    d.installed = f.iter().flat_map(|x| x.needs.iter()).filter(|id| have.ids.contains_key(*id))
+        .map(|id| (id.clone(), have.names.get(id).cloned().unwrap_or_else(|| pretty(id)))).collect();
     d.findings = f;
     d
 }
@@ -785,28 +1096,78 @@ fn native_call(m: &str) -> (&'static str, String) {
 }
 
 /// A NoSuchField/NoSuchMethodError, as (mod that owns the class, missing part, class short name). The owner comes from
-/// the frames that run that class ("" when none do), "minecraft" for the game's classes.
+/// the frames that run that class, else an installed mod whose id is a word of its package (the class is often not in
+/// the stack: 12-06 Fog called Polytone's field from its own code), "" when neither; "minecraft" for the game's classes,
+/// "neoforge" for the loader's.
 /// "Class a.b.ShaderLoader does not have member field 'boolean noMaterial'" → ("sodium", "noMaterial", "ShaderLoader").
-fn missing_part(error: &str, frames: &[&str]) -> Option<(String, String, String)> {
+fn missing_part(error: &str, frames: &[&str], have: &Have) -> Option<(String, String, String)> {
     let (kind, msg) = error.split_once(':')?;
     let msg = msg.trim();
     let (class, part) = if kind.ends_with("NoSuchFieldError") && msg.starts_with("Class ") {
         let class = msg.strip_prefix("Class ")?.split_whitespace().next()?;
         (class.to_string(), msg.rsplit(' ').next()?.trim_matches('\'').to_string())
     } else if kind.ends_with("NoSuchFieldError") || kind.ends_with("NoSuchMethodError") {
-        // "'void a.b.Foo.bar(int)'" or "'boolean a.b.Foo.baz'"
-        let sig = msg.trim_matches('\'').split_whitespace().last()?.split('(').next()?;
+        // "'void a.b.Foo.bar(int, a.b.Baz)'" or "'boolean a.b.Foo.baz'": the name is the last word before the "(".
+        let sig = msg.trim_matches('\'').split('(').next()?.split_whitespace().last()?;
         let (class, part) = sig.rsplit_once('.')?;
         (class.to_string(), part.to_string())
     } else {
         return None;
     };
+    let part = if part == "<init>" { "a constructor".to_string() } else { part };
     let class = class.replace('/', ".");
-    let owner = if class.starts_with("net.minecraft.") || class.starts_with("com.mojang.") { "minecraft".to_string() } else {
-        frames.iter().find(|f| f.contains(&format!("/{class}."))).and_then(|f| frame_mod(f)).map(|(id, _)| id).unwrap_or_default()
+    // Libraries Minecraft ships count as Minecraft: a mismatch there means a mod made for another game version.
+    let owner = if ["net.minecraft.", "com.mojang.", "org.joml.", "org.lwjgl."].iter().any(|p| class.starts_with(p)) { "minecraft".to_string() }
+    else if class.starts_with("net.neoforged.") { "neoforge".to_string() }
+    else if class.starts_with("net.minecraftforge.") { "forge".to_string() } else {
+        frames.iter().find(|f| f.contains(&format!("/{class}."))).and_then(|f| frame_mod(f)).map(|(id, _)| id)
+            .or_else(|| owner_from_package(&class.rsplit_once('.').map(|(p, _)| p).unwrap_or(&class).to_lowercase(), have))
+            .unwrap_or_default()
     };
     let short = class.rsplit('.').next().unwrap_or(&class).to_string();
     Some((owner, part, short))
+}
+
+/// Owners named in a card but never linked: the game and its loaders.
+const LOADERS: [&str; 3] = ["minecraft", "neoforge", "forge"];
+
+/// Package words too common to name a mod by (a mod called "client" or "config" says nothing about whose class it is).
+const GENERIC_WORDS: [&str; 24] = ["client", "common", "core", "mixin", "mixins", "util", "utils", "impl", "neoforge", "fabric",
+    "forge", "world", "render", "server", "compat", "main", "mods", "mod", "config", "api", "team", "lib", "dev", "github"];
+
+/// First package words that are a web domain, not a name: "net.mehvahdjukaar.polytone" names the mod third.
+const DOMAINS: &[&str] = &["com", "net", "org", "dev", "io", "me", "de", "fr", "uk", "xyz", "gg", "fi", "ru", "it", "nl", "pl",
+    "top", "cc", "co", "tv", "se", "ch", "at", "be", "cz", "eu", "ca", "us", "au", "jp", "kr", "cn", "br", "es", "moe", "sh",
+    "one", "info", "edu", "no", "dk", "hu", "ro", "ua", "by", "lt", "lv", "ee", "pt", "gr", "tr", "in", "nz", "space", "club", "site"];
+
+/// An id with its separators dropped, so "creative_core", "creative-core" and "creativecore" compare equal.
+fn flat(id: &str) -> String {
+    id.to_lowercase().replace(['_', '-'], "")
+}
+
+/// The installed mod a package belongs to.
+/// 1. Exact: a turned-on jar has classes under the package's first four, three (or, with no domain, two) words,
+///    longest first, so a class it lost in an update still finds it, and "net.blay09.mods.balm" tells Balm from
+///    Waystones. A key two jars share names no one (review 3: Jade Addons' classes were named as Jade).
+/// 2. Otherwise the package's name word, by the reverse-domain habit: "com.author.modname..." (third word, then
+///    fourth, then second) or "modname.client..." (first word), and only when that word is a turned-on mod's real id.
+///    Jar file names are never used: they become links, and words like "sound" or "platform" in a jar name named
+///    the wrong mod (12-06 re-review: mekanism.client.sound linked Sound Physics, iris.compat.sodium linked Sodium).
+fn owner_from_package(pkg: &str, have: &Have) -> Option<String> {
+    let words: Vec<&str> = pkg.split('.').collect();
+    let domain = DOMAINS.contains(&words[0]);
+    // Two words only without a domain: "com.author" would pin an author's missing mod on their installed one.
+    let low = if domain { 3 } else { 2 };
+    for depth in (low..=words.len().min(4)).rev() {
+        match have.pkgs.get(&words[..depth].join(".")) {
+            Some(id) if id.is_empty() => return None,
+            Some(id) => return Some(id.clone()),
+            None => {}
+        }
+    }
+    let order: &[usize] = if domain { &[2, 3, 1] } else { &[0] };
+    order.iter().filter_map(|&i| words.get(i)).filter(|w| w.len() >= 3 && !GENERIC_WORDS.contains(w))
+        .find_map(|w| have.ids.keys().find(|id| flat(id) == flat(w)).cloned())
 }
 
 /// "dev.boundless.render.VoxelRenderer.submit" → "VoxelRenderer.submit".
@@ -983,7 +1344,240 @@ mod tests {
         let f = &d.findings[0];
         assert_eq!(f.title, "A mod is missing something it needs");
         assert_eq!(f.detail, "aquamirae needs fragmentum 5.3.0 or above, but 5.2.0 is installed. Update fragmentum.");
+        assert_eq!(f.needs, vec!["fragmentum"]);
         assert!(!d.findings.iter().any(|x| x.title.contains("crashed the game")));
+    }
+
+    /// Odyssey 2026-12-05: Connector's one-time safety check stopped every Fabric mod, so sounds and fog said mru
+    /// "is not installed" although mru-...-fabric.jar was there. The cause is Connector (flow's mixins), not a
+    /// missing mod: no "Get mru" link, and the Connector finding comes first with flow to disable.
+    #[test]
+    fn connector_safeguard_is_the_cause_not_missing_mods() {
+        let t = "Description: Mod loading failures have occurred; consult the issue messages for more details\n\nnet.neoforged.neoforge.logging.CrashReportExtender$ModLoadingCrashException: Mod loading has failed\n\n-- Mod loading issue --\nDetails:\n\tMod file: <No mod information provided>\n\tFailure message: File mods\\flow-2.2.0+1.21.jar is a Fabric mod and cannot be loaded\n-- Mod loading issue --\nDetails:\n\tFailure message: File mods\\mru-1.0.41+1.21.1-fabric.jar is a Fabric mod and cannot be loaded\n-- Mod loading issue --\nDetails:\n\tMod file: <No mod information provided>\n\tFailure message: Found 1 incompatible Fabric mod. Details are provided below.\n\t\t\n\t\tWith the current configuration, Connector cannot guarantee a stable environment. Should you still want to proceed, please restart the game.\n\t\t\n\t\tThis one-time safety check can be disabled in Connector's config file under \"enableMixinSafeguard\".\n\t\t\n\t\tMod file flow-2.2.0+1.21.jar has failing mixins:\n\t\t- ScreenMixin#$render_animation\n-- Mod loading issue for: sounds --\nDetails:\n\tFailure message: Mod sounds requires mru 1.0.19+LTS+1.21.1 or above\n\t\tCurrently, mru is not installed\n\n-- Mod loading issue for: fog --\nDetails:\n\tFailure message: Mod fog requires mru 1.0.19+LTS+1.21.1+neoforge or above\n\t\tCurrently, mru is not installed\n\n-- Mod loading issue for: aquamirae --\nDetails:\n\tFailure message: Mod aquamirae requires fragmentum 5.3.0 or above\n\t\tCurrently, fragmentum is not installed\n";
+        let ids = jars(&[("mru", "mru-1.0.41+1.21.1-fabric.jar"), ("flow", "flow-2.2.0+1.21.jar")]);
+        let d = analyze_with("crash", t, &HashMap::new(), &ids);
+        let c = d.findings.iter().find(|f| f.title.starts_with("Connector's safety check")).expect("connector finding");
+        assert_eq!(c.severity, "critical");
+        assert_eq!((c.action.as_str(), c.target.as_str()), ("disable", "flow-2.2.0+1.21.jar"));
+        assert!(c.detail.contains("stopped 2 Fabric mods"), "{}", c.detail);
+        let m = d.findings.iter().find(|f| f.title.contains("missing")).expect("missing finding");
+        // Only the mod that really isn't there gets a link and is counted; mru is installed, just not loaded this time.
+        assert_eq!(m.title, "A mod is missing something it needs");
+        assert_eq!(m.needs, vec!["fragmentum"]);
+        let w = d.findings.iter().find(|f| f.title.contains("couldn't find what they need")).expect("warning");
+        assert_eq!(w.severity, "warning");
+        assert!(w.detail.contains("sounds needs mru 1.0.19+LTS+1.21.1 or above: it's installed (mru-1.0.41+1.21.1-fabric.jar) but couldn't load this time"), "{}", w.detail);
+        // Without the really missing one, nothing is offered to install.
+        let only = t.replace("\n-- Mod loading issue for: aquamirae --\nDetails:\n\tFailure message: Mod aquamirae requires fragmentum 5.3.0 or above\n\t\tCurrently, fragmentum is not installed\n", "");
+        let d = analyze_with("crash", &only, &HashMap::new(), &ids);
+        assert!(d.findings.iter().all(|f| f.needs.is_empty() && !f.title.contains("missing")));
+        assert!(d.findings.iter().position(|f| f.title.starts_with("Connector's")) < d.findings.iter().position(|f| f.title.contains("couldn't find")));
+        // Safeguard text without the per-file lines: no "0 Fabric mods", and installed mods still get no link.
+        let bare: String = only.lines().filter(|l| !l.contains("is a Fabric mod and cannot be loaded")).collect::<Vec<_>>().join("\n");
+        let d = analyze_with("crash", &bare, &HashMap::new(), &ids);
+        assert!(d.findings[0].detail.contains("stopped the Fabric mods from loading"), "{}", d.findings[0].detail);
+        assert!(d.findings.iter().all(|f| f.needs.is_empty()));
+    }
+
+    fn jars(v: &[(&str, &str)]) -> Have {
+        Have { ids: v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), ..Default::default() }
+    }
+
+    /// Review r18: in a working Connector pack every crash lists the normal "is a Fabric mod" notes; they are not the cause.
+    #[test]
+    fn fabric_notes_in_a_connector_pack_are_not_a_finding() {
+        let t = "\tFailure message: File mods\\mru-1.0.41+1.21.1-fabric.jar is a Fabric mod and cannot be loaded\n\tFailure message: Mod ecologics requires neoforge 21.1.264 or above\n\t\tCurrently, neoforge is 21.1.252\n\tFailure message: Mod towers requires yungsapi 5.1.0 or above\n\t\tCurrently, yungsapi is not installed\n";
+        let ids = jars(&[("mru", "mru-1.0.41+1.21.1-fabric.jar")]);
+        // Real fml crashes name Connector's service; its own id is in a nested jar the index can't see.
+        let d = analyze_with("crash", &format!("{t}\t\tconnector_loader TRANSFORMATIONSERVICE\n"), &HashMap::new(), &ids);
+        assert!(!d.findings.iter().any(|f| f.title.contains("Fabric mod")), "{:?}", d.findings.iter().map(|f| &f.title).collect::<Vec<_>>());
+        let m = &d.findings[0];
+        assert_eq!(m.title, "2 mods are missing things they need");
+        // The loader is not a download.
+        assert_eq!(m.needs, vec!["yungsapi"]);
+        // Connector absent: then it is the cause, and the Fabric-only library still gets a link.
+        let t2 = format!("{t}\tFailure message: Mod sounds requires mru 1.0.19 or above\n\t\tCurrently, mru is not installed\n");
+        let d = analyze_with("crash", &t2, &HashMap::new(), &jars(&[("mru", "mru-1.0.41+1.21.1-fabric.jar")]));
+        assert_eq!(d.findings[0].title, "1 Fabric mod couldn't load");
+        let m = d.findings.iter().find(|f| f.title.contains("missing")).unwrap();
+        assert_eq!(m.needs, vec!["yungsapi", "mru"]);
+        assert!(m.detail.contains("only the Fabric file is installed (mru-1.0.41+1.21.1-fabric.jar)"), "{}", m.detail);
+        assert!(!d.findings.iter().any(|f| f.fix.starts_with("Nothing to install")));
+    }
+
+    /// Review r18 round 2: installed after the crash, turned off, mixed "_"/"-" ids, a non-Fabric jar under the
+    /// safeguard, and the game version are each said plainly, and none of them gets a Get link.
+    #[test]
+    fn dependency_states_after_round_two() {
+        let t = "With the current configuration, Connector cannot guarantee a stable environment.\n\tFailure message: File mods\\a-b-c-1.0.jar is a Fabric mod and cannot be loaded\n\tFailure message: Mod w requires icys_lib 1.1.0 or above\n\t\tCurrently, icys_lib is not installed\n\tFailure message: Mod x requires betterend 21.0 or above\n\t\tCurrently, betterend is not installed\n\tFailure message: Mod y requires a_b_c 1.0 or above\n\t\tCurrently, a_b_c is not installed\n\tFailure message: Mod z requires neolib 2.0 or above\n\t\tCurrently, neolib is not installed\n\tFailure message: Mod foo requires minecraft 1.21.4 or above\n\t\tCurrently, minecraft is 1.21.1\n";
+        let mut have = jars(&[("icys_lib", "icys_lib-neoforge-1.1.0.jar"), ("a_b-c", "a-b-c-1.0.jar"), ("neolib", "neolib-2.0.jar")]);
+        have.newer.insert("icys_lib-neoforge-1.1.0.jar".into());
+        have.disabled.insert("betterend".into(), "better-end-21.0.11.jar.disabled".into());
+        let d = analyze_with("crash", t, &HashMap::new(), &have);
+        let all = |s: &str| d.findings.iter().find(|f| f.detail.contains(s)).map(|f| (f.severity.clone(), f.title.clone())).unwrap_or_default();
+        assert!(d.findings.iter().all(|f| f.needs.is_empty()), "{:?}", d.findings);
+        assert_eq!(all("icys_lib-neoforge-1.1.0.jar was added after this crash").0, "info");
+        assert_eq!(all("it's turned off (better-end-21.0.11.jar.disabled). Turn it on in Mods.").0, "critical");
+        assert_eq!(all("y needs a_b_c 1.0 or above: it's installed (a-b-c-1.0.jar) but couldn't load this time").0, "warning");
+        // neolib is not one of the Fabric jars Connector stopped, so restarting won't help: not "this time".
+        // A jar in Mods that didn't load crashes every time (a Forge build, say): critical, no link, "put back" said too.
+        assert_eq!(all("z needs neolib 2.0 or above: neolib-2.0.jar is in Mods but didn't load. If you turned it on").0, "critical");
+        assert_eq!(all("foo needs Minecraft 1.21.4 or above, but this pack is on 1.21.1. Get the foo version made for 1.21.1").0, "critical");
+    }
+
+    /// Review r18 round 3: an update made after the crash, loader ids spelled with "_" or "-", and a turned-off copy
+    /// of a wrong-version dependency; a dependency-only crash never falls back to "X crashed the game".
+    #[test]
+    fn dependency_states_after_round_three() {
+        let t = "---- Minecraft Crash Report ----\nDescription: Mod loading failures have occurred; consult the issue messages for more details.\n\njava.lang.RuntimeException\n\tat net.minecraft.client.Minecraft.<init>(Minecraft.java:1)\n\n-- Mod loading issue for: towers --\nDetails:\n\tFailure message: Mod towers requires yungsapi 5.1.0 or above\n\t\tCurrently, yungsapi is 5.0.0\n\tFailure message: Mod foo requires fabric_loader 0.16.0 or above\n\t\tCurrently, fabric_loader is 0.15.11\n\tFailure message: Mod bar requires quilt-loader 0.26 or above\n\t\tCurrently, quilt-loader is not installed\n\tFailure message: Mod baz requires lib2 2.0 or above\n\t\tCurrently, lib2 is 1.0\n";
+        let mut have = jars(&[("yungsapi", "YungsApi-1.21.1-NeoForge-5.1.0.jar"), ("lib2", "lib2-1.0.jar")]);
+        have.newer.insert("YungsApi-1.21.1-NeoForge-5.1.0.jar".into());
+        have.disabled.insert("lib2".into(), "lib2-2.0.jar.disabled".into());
+        let d = analyze_with("crash", t, &HashMap::new(), &have);
+        let m = d.findings.iter().find(|f| f.title.contains("missing")).expect("critical");
+        assert_eq!(m.needs, vec!["lib2"], "{:?}", d.findings);
+        assert!(m.detail.contains("A turned-off copy is also in Mods (lib2-2.0.jar.disabled): if that one is 2.0 or above, turn it on and turn lib2-1.0.jar off"), "{}", m.detail);
+        assert!(m.detail.contains("Update fabric_loader, or get an older foo"), "{}", m.detail);
+        let s = d.findings.iter().find(|f| f.severity == "info" && f.detail.contains("yungsapi")).expect("since");
+        assert!(s.detail.contains("5.0.0 was installed then, and YungsApi-1.21.1-NeoForge-5.1.0.jar was added after this crash"), "{}", s.detail);
+        // Only the "since" line: the card must not blame a mod or Minecraft.
+        let t2 = "---- Minecraft Crash Report ----\nDescription: Mod loading failures have occurred\n\njava.lang.RuntimeException\n\tat net.minecraft.client.Minecraft.<init>(Minecraft.java:1)\n\tFailure message: Mod towers requires yungsapi 5.1.0 or above\n\t\tCurrently, yungsapi is 5.0.0\n";
+        let d = analyze_with("crash", t2, &HashMap::new(), &have);
+        assert!(d.findings.iter().all(|f| f.severity != "critical"), "{:?}", d.findings);
+        assert_eq!(d.headline, "Already in Mods now");
+    }
+
+    /// Review r18 round 4: a mod that failed itself is still named next to a dependency line; the wrong copy turned
+    /// off since says so; the crash time comes from the report's name.
+    #[test]
+    fn dependency_states_after_round_four() {
+        let mut have = jars(&[("yungsapi", "YungsApi-5.1.0.jar")]);
+        have.newer.insert("YungsApi-5.1.0.jar".into());
+        let t = "---- Minecraft Crash Report ----\nDescription: Mod loading failures have occurred\n\njava.lang.RuntimeException\n\tat net.minecraft.client.Minecraft.<init>(Minecraft.java:1)\n\tFailure message: Mod towers requires yungsapi 5.1.0 or above\n\t\tCurrently, yungsapi is 5.0.0\n\tFailure message: Baz (baz) has failed to load correctly\n";
+        let d = analyze_with("crash", t, &HashMap::new(), &have);
+        assert_eq!(d.headline, "Baz failed while loading", "{:?}", d.findings);
+        // NeoForge 21's wordings name the mod too (its class-loading wording with an id; Forge 47's has none: round six).
+        for w in ["encountered an error while dispatching the FMLCommonSetupEvent event", "has class loading errors"] {
+            let t3 = t.replace("has failed to load correctly", w).replace("java.lang.RuntimeException", "net.neoforged.fml.ModLoadingException") + "\tMinecraft Version: 1.21.1\n";
+            assert_eq!(analyze_with("crash", &t3, &HashMap::new(), &have).headline, "Baz failed while loading", "{w}");
+        }
+        // No range: the wording still reads.
+        let mut two = jars(&[("lib2", "lib2-1.0.jar")]);
+        two.disabled.insert("lib2".into(), "lib2-2.0.jar.disabled".into());
+        let d = analyze_with("crash", "\tFailure message: Mod foo requires lib2\n\t\tCurrently, lib2 is 1.0\n", &HashMap::new(), &two);
+        assert!(d.findings[0].detail.contains("if that one is the version it needs, turn it on"), "{}", d.findings[0].detail);
+        // A library nested in another jar is not "removed": the old true line stays.
+        let d = analyze_with("crash", "\tFailure message: Mod towers requires mixinextras 0.4.0 or above\n\t\tCurrently, mixinextras is 0.3.5\n", &HashMap::new(), &jars(&[("se", "se.jar")]));
+        assert!(d.findings[0].detail.ends_with("but 0.3.5 is installed. Update mixinextras."), "{}", d.findings[0].detail);
+        for bad in ["crash-2026x11x22x04x45x30.txt", "crash-2026-13-40_99.99.99.txt", "crash-2026-11-22_-4.45.30.txt", "crash-1970-01-01_00.00.00-x.txt"] {
+            assert!(name_time_ms(bad).is_none(), "{bad}");
+        }
+        let mut off = Have::default();
+        off.disabled.insert("yungsapi".into(), "YungsApi-5.0.0.jar.disabled".into());
+        let t2 = "\tFailure message: Mod towers requires yungsapi 5.1.0 or above\n\t\tCurrently, yungsapi is 5.0.0\n";
+        let d = analyze_with("crash", t2, &HashMap::new(), &off);
+        assert!(d.findings[0].detail.contains("but 5.0.0 was installed. A turned-off copy is in Mods (YungsApi-5.0.0.jar.disabled): turn it on if it's 5.1.0 or above; otherwise get yungsapi 5.1.0 or above."), "{}", d.findings[0].detail);
+        assert_eq!(d.findings[0].needs, vec!["yungsapi"]);
+        let a = name_time_ms("crash-reports/crash-2026-11-22_04.45.30-fml.txt").unwrap();
+        let b = name_time_ms("crash-2026-11-22_04.45.31-client.txt").unwrap();
+        assert_eq!(b - a, 1000);
+        assert!(name_time_ms("hs_err_pid1.log").is_none());
+    }
+
+    #[test]
+    fn dependency_states_after_round_six() {
+        let mut have = jars(&[("yungsapi", "YungsApi-5.1.0.jar"), ("baz", "baz.jar")]);
+        have.newer.insert("YungsApi-5.1.0.jar".into());
+        let dep = "\tFailure message: Mod towers requires yungsapi 5.1.0 or above\n\t\tCurrently, yungsapi is 5.0.0\n";
+        // Forge 47 names no id; a name with brackets is all name; the deferred-work and mixin wordings count.
+        for (w, head, act) in [
+            ("Baz has class loading errors", "Baz failed while loading", ""),
+            ("Archers (RPG Series) has class loading errors", "Archers (RPG Series) failed while loading", ""),
+            ("Baz (baz) encountered an error processing deferred work", "Baz failed while loading", "disable"),
+            ("Mixin application of baz.mixins.json:FooMixin from Baz (baz) has failed", "Baz failed while loading", "disable"),
+        ] {
+            let d = analyze_with("crash", &format!("{dep}\tFailure message: {w}\n"), &HashMap::new(), &have);
+            assert_eq!(d.headline, head, "{w}: {:?}", d.findings);
+            let c = d.findings.iter().find(|x| x.title == head).unwrap();
+            assert_eq!(c.action, act, "{w}");
+        }
+        assert_eq!(failed_mod("Something else has failed", false), None);
+        // Round 7: Forge 47's class-loading wording never carries an id; versions and spaces aren't ids; " from " in a
+        // mixin owner's name; a file name holding the wording.
+        assert_eq!(failed_mod("Embeddium (sodium) has class loading errors", false), Some(("Embeddium (sodium)".into(), String::new())));
+        assert_eq!(failed_mod("Create Addon (1.20.1) has failed to load correctly", false), Some(("Create Addon (1.20.1)".into(), String::new())));
+        assert_eq!(failed_mod("Mixin application of tales.mixins.json:AMixin from Tales from the Crypt (talesfromthecrypt) has failed", false),
+            Some(("Tales from the Crypt".into(), "talesfromthecrypt".into())));
+        assert_eq!(failed_mod("File mods\\fix has class loading errors.jar is not a valid mod file", false), None);
+        assert_eq!(failed_mod("Baz (baz) has failed to load correctly", false), Some(("Baz".into(), "baz".into())));
+        // Round 8: NeoForge's class-loading wording carries the id; a file line with the wording mid-name is a file.
+        assert_eq!(failed_mod("Baz (baz) has class loading errors", true), Some(("Baz".into(), "baz".into())));
+        assert_eq!(failed_mod("Archers (RPG Series) has class loading errors", true), Some(("Archers (RPG Series)".into(), String::new())));
+        assert_eq!(failed_mod("File x has class loading errors v2.jar is not a valid mod file", false), None);
+        let neo = "\tat net.neoforged.fml.ModLoader.load(ModLoader.java:1)\n\tMinecraft Version: 1.21.1\n";
+        let d = analyze_with("crash", &format!("{neo}{dep}\tFailure message: Baz (baz) has class loading errors\n\tFailure message: Baz (baz) has failed to load correctly\n"), &HashMap::new(), &have);
+        let c = d.findings.iter().find(|x| x.title == "Baz failed while loading").unwrap();
+        assert_eq!((c.detail.lines().count(), c.action.as_str(), c.target.as_str()), (1, "disable", "baz.jar"));
+        // Round 9: NeoForge for 1.20.4 (and a stray NeoForge frame with no version) still writes no id: all name.
+        let mut sod = jars(&[("yungsapi", "YungsApi-5.1.0.jar"), ("sodium", "sodium.jar")]);
+        sod.newer.insert("YungsApi-5.1.0.jar".into());
+        for pre in ["\tat net.neoforged.fml.ModLoader.load(ModLoader.java:1)\n\tMinecraft Version: 1.20.4\n", "\tat net.neoforged.bus.EventBus.post(EventBus.java:1)\n"] {
+            let d = analyze_with("crash", &format!("{pre}{dep}\tFailure message: Embeddium (sodium) has class loading errors\n"), &HashMap::new(), &sod);
+            let c = d.findings.iter().find(|x| x.title == "Embeddium (sodium) failed while loading").unwrap_or_else(|| panic!("{:?}", d.findings));
+            assert_eq!((c.action.as_str(), c.target.as_str()), ("", ""));
+        }
+        // File lines in any case or file type are files.
+        assert_eq!(failed_mod(r"File mods\x has class loading errors v2.JAR is not a valid mod file", false), None);
+        assert_eq!(failed_mod(r"File mods\Foo has failed to load correctly v2.zip is not a jar file", true), None);
+        assert_eq!(failed_mod("File Manager (filemanager) has failed to load correctly", false), Some(("File Manager".into(), "filemanager".into())));
+        // Same name, two ids: both lines stay.
+        let d = analyze_with("crash", &format!("{dep}\tFailure message: Baz (baz) has failed to load correctly\n\tFailure message: Baz (bazfork) has failed to load correctly\n"), &HashMap::new(), &have);
+        assert_eq!(d.findings.iter().find(|x| x.title == "Baz failed while loading").unwrap().detail.lines().count(), 2);
+        // The same mod in two wordings: one line, and the id from the second gives Disable.
+        let d = analyze_with("crash", &format!("{dep}\tFailure message: Baz has class loading errors\n\tFailure message: Baz (baz) has failed to load correctly\n"), &HashMap::new(), &have);
+        let c = d.findings.iter().find(|x| x.title == "Baz failed while loading").unwrap();
+        assert_eq!((c.detail.lines().count(), c.action.as_str(), c.target.as_str()), (1, "disable", "baz.jar"));
+        // Listed twice: one line.
+        let d = analyze_with("crash", &format!("{dep}\tFailure message: Baz (baz) has failed to load correctly\n\tFailure message: Baz (baz) has failed to load correctly\n"), &HashMap::new(), &have);
+        assert_eq!(d.findings.iter().find(|x| x.title == "Baz failed while loading").unwrap().detail.lines().count(), 1);
+        // A truly missing dependency heads the card list, above the failed mod.
+        let d = analyze_with("crash", "\tFailure message: Mod towers requires zzlib 1.0 or above\n\t\tCurrently, zzlib is not installed\n\tFailure message: Baz (baz) has failed to load correctly\n", &HashMap::new(), &have);
+        assert_eq!(d.headline, "A mod is missing something it needs", "{:?}", d.findings);
+        assert!(d.findings.iter().any(|x| x.title == "Baz failed while loading"));
+        // Maven ranges read as words.
+        assert_eq!(human_range("[2.0,)"), "2.0 or newer");
+        assert_eq!(human_range("[1.0,2.0)"), "1.0 up to (not including) 2.0");
+        assert_eq!(human_range("[1.0]"), "1.0");
+        assert_eq!(human_range("(,3.0]"), "3.0 or older");
+        assert_eq!(human_range("(1.0,)"), "newer than 1.0");
+        assert_eq!(human_range("(1.0,2.0)"), "newer than 1.0 and older than 2.0");
+        assert_eq!(human_range("(1.0,2.0]"), "newer than 1.0, up to 2.0");
+        assert_eq!(human_range("5.1.0 or above"), "5.1.0 or above");
+        assert_eq!(human_range("[1,2),[3,)"), "[1,2),[3,)");
+        assert_eq!(human_range(""), "");
+    }
+
+    /// Review r18: the installed file comes from jar metadata, not a name prefix; Connector's "_" ids find "-" jars.
+    #[test]
+    fn installed_dependency_is_matched_by_id_not_file_name() {
+        let t = "With the current configuration, Connector cannot guarantee a stable environment.\n\tFailure message: File mods\\create-steam-n-rails-fabric-1.6.jar is a Fabric mod and cannot be loaded\n\tFailure message: File mods\\my-lib-1.0-fabric.jar is a Fabric mod and cannot be loaded\n\tFailure message: Mod addon requires create 6.0.0 or above\n\t\tCurrently, create is not installed\n\tFailure message: Mod other requires my_lib 1.0 or above\n\t\tCurrently, my_lib is not installed\n";
+        let ids = jars(&[("railways", "create-steam-n-rails-fabric-1.6.jar"), ("my-lib", "my-lib-1.0-fabric.jar")]);
+        let d = analyze_with("crash", t, &HashMap::new(), &ids);
+        let m = d.findings.iter().find(|f| f.title.contains("missing")).expect("create is really missing");
+        assert_eq!(m.needs, vec!["create"]);
+        let w = d.findings.iter().find(|f| f.severity == "warning").expect("my_lib is installed");
+        assert!(w.detail.contains("other needs my_lib 1.0 or above: it's installed (my-lib-1.0-fabric.jar)"), "{}", w.detail);
+    }
+
+    /// Two mods needing the same library list it once, so the page shows one link (Odyssey, 2026-12-05).
+    #[test]
+    fn shared_missing_library_is_linked_once() {
+        let t = "-- Mod loading issue for: sounds --\nDetails:\n\tFailure message: Mod sounds requires mru 1.0.19+LTS+1.21.1 or above\n\t\tCurrently, mru is not installed\n\n-- Mod loading issue for: fog --\nDetails:\n\tFailure message: Mod fog requires mru 1.0.19+LTS+1.21.1+neoforge or above\n\t\tCurrently, mru is not installed\n";
+        let d = analyze("crash", t, &HashMap::new());
+        let f = &d.findings[0];
+        assert_eq!(f.title, "2 mods are missing things they need");
+        assert_eq!(f.needs, vec!["mru"]);
+        assert!(f.detail.contains("sounds needs mru 1.0.19+LTS+1.21.1 or above, which isn't installed"));
     }
 
     #[test]
@@ -991,6 +1585,7 @@ mod tests {
         let t = "\tMod ID: 'balm', Requested by: 'waystones', Expected range: '[21.0,)', Actual version: '[MISSING]'\n";
         let d = analyze("crash", t, &HashMap::new());
         assert!(d.findings[0].detail.contains("waystones needs balm"));
+        assert_eq!(d.findings[0].needs, vec!["balm"]);
         let log = "[12:00:00] [Server thread/WARN] [minecraft/MinecraftServer]: Can't keep up! Is the server overloaded? Running 2500ms or 50 ticks behind\n[12:00:01] [Render thread/ERROR] [sodium/]: oops\n";
         let d = analyze("log", log, &HashMap::new());
         assert!(d.findings.iter().any(|f| f.title.starts_with("The world lagged 1 time")));
@@ -1045,5 +1640,149 @@ siginfo: EXCEPTION_ACCESS_VIOLATION (0xc0000005), reading address 0x000000000000
         assert_eq!(d.suspects[0].mod_id, "windowportals");
         assert_eq!(d.findings[0].title, "Windowportals crashed the game");
         assert!(d.findings[0].detail.contains("a part of Sodium (noMaterial, in ShaderLoader)"), "{}", d.findings[0].detail);
+        assert_eq!(d.findings[0].needs, vec!["windowportals".to_string(), "sodium".to_string()]);
+    }
+
+    /// 12-06 Odyssey crash: Fog reads a Polytone field from its own code, so no frame runs Polytone's class. The other
+    /// mod is named from the class's package and both are linked; it used to read "the installed another mod".
+    #[test]
+    fn a_version_mismatch_names_and_links_the_other_mod() {
+        let t = "Description: Ticking entity\n\njava.lang.NoSuchFieldError: Class net.mehvahdjukaar.polytone.Polytone does not have member field 'net.mehvahdjukaar.polytone.biome.BiomeEffectsManager BIOME_MODIFIERS'\n\
+\tat TRANSFORMER/fog@1.11.0-1.21.1/dev.imb11.fog.client.compat.polytone.PolytoneCompat.getFogColorsFromPolytone(PolytoneCompat.java:48) ~[Fog-neoforge-1.11.0-1.21.1.jar%23884!/:?] {re:classloading}\n\
+\tat TRANSFORMER/fog@1.11.0-1.21.1/dev.imb11.fog.client.FogManager.onEndTick(FogManager.java:149) ~[Fog-neoforge-1.11.0-1.21.1.jar%23884!/:?] {re:mixin,re:classloading}\n\
+\tat TRANSFORMER/minecraft@1.21.1/net.minecraft.client.Minecraft.tick(Minecraft.java:1856) [client-1.21.1-20240808.144430-srg.jar%23682!/:?] {re:mixin}\n";
+        let have = jars(&[("fog", "fog-neoforge-1.11.0-1.21.1.jar"), ("polytone", "polytone-neoforge-1.21-3.5.9.jar")]);
+        let d = analyze_with("crash", t, &files(&["fog-neoforge-1.11.0-1.21.1.jar", "polytone-neoforge-1.21-3.5.9.jar", "client-tweaks.jar"]), &have);
+        let f = &d.findings[0];
+        assert!(!f.detail.contains("another mod"), "{}", f.detail);
+        assert!(f.detail.contains("a part of Polytone (BIOME_MODIFIERS, in Polytone)"), "{}", f.detail);
+        assert_eq!(f.needs, vec!["fog".to_string(), "polytone".to_string()]);
+    }
+
+    /// No installed jar matches the class's package: no name is made up and no link is shown.
+    #[test]
+    fn a_mismatch_with_an_unknown_owner_names_nothing() {
+        let t = "Description: x\n\njava.lang.NoSuchFieldError: Class org.example.client.Thing does not have member field 'int x'\n\
+\tat TRANSFORMER/fog@1.11.0-1.21.1/dev.imb11.fog.client.FogManager.onEndTick(FogManager.java:149) ~[Fog-neoforge-1.11.0-1.21.1.jar%23884!/:?] {re:mixin}\n";
+        let d = analyze("crash", t, &files(&["fog-neoforge-1.11.0-1.21.1.jar", "client-tweaks.jar"]));
+        let f = &d.findings[0];
+        assert!(f.detail.contains("a part of another mod (x, in Thing) that isn't in the version installed"), "{}", f.detail);
+        assert!(f.needs.is_empty(), "{:?}", f.needs);
+    }
+
+    /// The crashing mod and a "Caused by:" NoSuch* error, as a stack line from `addon`.
+    fn mismatch(error: &str, caused: bool) -> String {
+        let (top, cause) = if caused { ("java.lang.RuntimeException: event failed".to_string(), format!("Caused by: {error}\n")) } else { (error.to_string(), String::new()) };
+        format!("Description: x\n\n{top}\n\tat TRANSFORMER/addon@1.0/com.someone.addon.Thing.run(Thing.java:1) ~[addon-1.0.jar%23884!/:?] {{re:mixin}}\n{cause}")
+    }
+
+    fn have_with(ids: &[&str], pkgs: &[(&str, &str)], names: &[(&str, &str)]) -> Have {
+        Have {
+            ids: ids.iter().map(|i| (i.to_string(), format!("{i}.jar"))).collect(),
+            pkgs: pkgs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
+            names: names.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn card(error: &str, caused: bool, have: &Have) -> Finding {
+        let d = analyze_with("crash", &mismatch(error, caused), &files(&["addon-1.0.jar"]), have);
+        d.findings.into_iter().find(|f| f.title.contains("crashed the game")).expect("a crash card")
+    }
+
+    /// 12-06 re-review: a domain-less package was read from its second word on ("mekanism.client.sound" -> Sound
+    /// Physics); the jar that owns "mekanism.client.*" is the owner.
+    #[test]
+    fn a_domainless_package_is_found_through_its_jar() {
+        let have = have_with(&["addon", "mekanism", "sound_physics_remastered"], &[("mekanism.client.render", "mekanism"), ("com.sonicether.soundphysics", "sound_physics_remastered")], &[("mekanism", "Mekanism")]);
+        let f = card("java.lang.NoSuchMethodError: 'void mekanism.client.sound.SoundHandler.play(int)'", false, &have);
+        assert!(f.detail.contains("a part of Mekanism (play, in SoundHandler)"), "{}", f.detail);
+        assert_eq!(f.needs, vec!["addon", "mekanism"]);
+    }
+
+    /// The jar's own package wins over any word: YACL's "platform" subpackage is YACL's, not an installed "platform" mod.
+    #[test]
+    fn a_package_owned_by_a_jar_beats_a_word_that_is_another_id() {
+        let have = have_with(&["addon", "yet_another_config_lib_v3", "platform"], &[("dev.isxander.yacl3", "yet_another_config_lib_v3")], &[("yet_another_config_lib_v3", "YetAnotherConfigLib")]);
+        let f = card("java.lang.NoSuchMethodError: 'void dev.isxander.yacl3.platform.YACLPlatform.x()'", false, &have);
+        assert!(f.detail.contains("a part of YetAnotherConfigLib"), "{}", f.detail);
+        assert_eq!(f.needs, vec!["addon", "yet_another_config_lib_v3"]);
+    }
+
+    /// The mod's name word comes before its compat subpackages: iris.compat.sodium is Iris.
+    #[test]
+    fn a_compat_subpackage_does_not_name_the_other_mod() {
+        let have = have_with(&["addon", "iris", "sodium"], &[], &[]);
+        let f = card("java.lang.NoSuchMethodError: 'void net.irisshaders.iris.compat.sodium.Hook.x()'", false, &have);
+        assert!(f.detail.contains("a part of Iris"), "{}", f.detail);
+        assert_eq!(f.needs, vec!["addon", "iris"]);
+    }
+
+    /// A word only links when it is a turned-on mod's real id: a jar-name word ("entity", "sound") never does, and a
+    /// missing mod is not pinned on an installed one by the same author.
+    #[test]
+    fn no_link_from_jar_words_or_an_authors_other_mod() {
+        let have = have_with(&["addon", "moonlight"], &[("net.mehvahdjukaar.moonlight", "moonlight")], &[]);
+        let f = card("java.lang.NoSuchMethodError: 'void net.mehvahdjukaar.polytone.Polytone.x()'", false, &have);
+        assert!(f.detail.contains("a part of another mod"), "{}", f.detail);
+        assert!(f.needs.is_empty(), "{:?}", f.needs);
+        let d = analyze_with("crash", &mismatch("java.lang.NoSuchMethodError: 'void org.unknown.entity.Thing.x()'", false), &files(&["addon-1.0.jar", "entity-culling-1.0.jar"]), &have_with(&["addon"], &[], &[]));
+        let f = d.findings.into_iter().find(|f| f.title.contains("crashed the game")).unwrap();
+        assert!(f.needs.is_empty(), "{:?}", f.needs);
+    }
+
+    /// The NoSuch* error under a "Caused by:" is read; a constructor reads as one; Forge and JOML are named, never linked.
+    #[test]
+    fn caused_by_constructors_and_loaders() {
+        let have = have_with(&["addon", "polytone"], &[("net.mehvahdjukaar.polytone", "polytone")], &[("polytone", "Polytone")]);
+        let f = card("java.lang.NoSuchMethodError: 'void net.mehvahdjukaar.polytone.biome.Entry.<init>(int)'", true, &have);
+        assert!(f.detail.contains("a part of Polytone (a constructor, in Entry)"), "{}", f.detail);
+        assert_eq!(f.needs, vec!["addon", "polytone"]);
+        let f = card("java.lang.NoSuchMethodError: 'void net.minecraftforge.common.Foo.x()'", false, &have);
+        assert!(f.detail.contains("a part of Forge"), "{}", f.detail);
+        assert_eq!(f.needs, vec!["addon"]);
+        let f = card("java.lang.NoSuchMethodError: 'org.joml.Vector3f org.joml.Vector3f.x()'", false, &have);
+        assert!(f.detail.contains("a part of Minecraft"), "{}", f.detail);
+        assert_eq!(f.needs, vec!["addon"]);
+    }
+
+    /// Installed linked mods come back with their display names, for an "Update <name>" button.
+    #[test]
+    fn installed_links_carry_their_names() {
+        let have = have_with(&["addon", "polytone"], &[("net.mehvahdjukaar.polytone", "polytone")], &[("polytone", "Polytone"), ("addon", "The Addon")]);
+        let d = analyze_with("crash", &mismatch("java.lang.NoSuchMethodError: 'void net.mehvahdjukaar.polytone.Polytone.x()'", false), &files(&["addon-1.0.jar"]), &have);
+        assert_eq!(d.installed.get("polytone").map(String::as_str), Some("Polytone"));
+        assert_eq!(d.installed.get("addon").map(String::as_str), Some("The Addon"));
+    }
+
+    /// Review 3: a key two jars share names no one (Jade Addons under snownee.jade.addon, Jade too); a four-word key
+    /// tells an author's mods apart (net.blay09.mods.balm); a sibling jar is never named by prefix alone.
+    #[test]
+    fn shared_keys_name_no_one_and_four_words_tell_mods_apart() {
+        let have = have_with(&["addon", "jade", "jadeaddons", "balm", "waystones", "tfcompat"],
+            &[("snownee.jade", ""), ("snownee.jade.addon", ""), ("snownee.jade.addon.create", "jadeaddons"), ("snownee.jade.api", "jade"),
+              ("net.blay09.mods", ""), ("net.blay09.mods.balm", "balm"), ("net.blay09.mods.waystones", "waystones"),
+              ("twilightforest.compat", "tfcompat"), ("twilightforest.compat.jei", "tfcompat")],
+            &[("balm", "Balm")]);
+        let f = card("java.lang.NoSuchMethodError: 'void snownee.jade.addon.create.Thing.x()'", false, &have);
+        assert_eq!(f.needs, vec!["addon", "jadeaddons"]);
+        let f = card("java.lang.NoSuchMethodError: 'void snownee.jade.addon.lost.Thing.x()'", false, &have);
+        assert!(f.needs.is_empty(), "{:?}", f.needs);
+        let f = card("java.lang.NoSuchMethodError: 'void net.blay09.mods.balm.api.Balm.x()'", false, &have);
+        assert!(f.detail.contains("a part of Balm"), "{}", f.detail);
+        assert_eq!(f.needs, vec!["addon", "balm"]);
+        let f = card("java.lang.NoSuchMethodError: 'void twilightforest.integration.TFIntegration.x()'", false, &have);
+        assert!(f.needs.is_empty(), "{:?}", f.needs);
+        let f = card("java.lang.NoSuchMethodError: 'void top.theillusivec4.caelus.api.X.x()'", false, &have_with(&["addon", "curios"], &[("top.theillusivec4.curios", "curios")], &[]));
+        assert!(f.needs.is_empty(), "{:?}", f.needs);
+    }
+
+    /// Review 3, N9: a NoSuch* "Caused by:" elsewhere in the report is not this crash's cause.
+    #[test]
+    fn only_the_errors_own_cause_chain_is_read() {
+        let have = have_with(&["addon", "polytone"], &[("net.mehvahdjukaar.polytone", "polytone")], &[]);
+        let t = "Description: x\n\njava.lang.IllegalStateException: bad state\n\tat TRANSFORMER/addon@1.0/com.someone.addon.Thing.run(Thing.java:1) ~[addon-1.0.jar%23884!/:?] {re:mixin}\n\nA detailed walkthrough of the error\n-- Details --\nCaused by: java.lang.NoSuchMethodError: 'void net.mehvahdjukaar.polytone.Polytone.x()'\n";
+        let d = analyze_with("crash", t, &files(&["addon-1.0.jar"]), &have);
+        assert!(d.findings.iter().all(|f| !f.needs.contains(&"polytone".to_string())), "{:?}", d.findings.iter().map(|f| &f.needs).collect::<Vec<_>>());
     }
 }

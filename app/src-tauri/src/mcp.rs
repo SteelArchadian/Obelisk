@@ -32,15 +32,19 @@ pub(crate) fn tools() -> Value {
 fn all_tools() -> Value {
     let copy = copy_arg();
     let obj = |props: Value, req: &[&str]| json!({ "type": "object", "properties": props, "required": req });
-    let t = |name: &str, desc: &str, schema: Value| json!({ "name": name, "description": desc, "inputSchema": schema });
+    // A tool the public build leaves out is never built, so its text (paths, chat names) is not in that exe either.
+    macro_rules! t { ($name:expr, $desc:expr, $schema:expr) => {
+        if cfg!(feature = "public") && !PUBLIC_TOOLS.contains(&$name) { Value::Null }
+        else { json!({ "name": $name, "description": $desc, "inputSchema": $schema }) }
+    }; }
     let st = || json!({ "type": "string" });
     let int = || json!({ "type": "integer" });
     let strs = || json!({ "type": "array", "items": { "type": "string" } });
     let job = || json!({ "job": { "type": "integer" } });
     json!([
-        t("guide", "Read first: everything Obelisk can do for you (simulations, tests, screenshots, bisect, profiling, mod management) and its rules.", obj(json!({}), &[])),
-        t("copies", "Test copies and whether a game runs in each.", obj(json!({}), &[])),
-        t("launch", "Launch a test copy (waits for the bench lock; perf/fps runs queue until the user is away and end \"invalid\" when they return; muted, off-screen, test harness). HARD CAPS: hold <=120 s; a non-perf run is killed 120 s after reaching the world (375 s in all); a perf run 600 s in all; larger timeout/eta are clamped. Split longer work into several runs. Returns a job: use wait; end with kill when no save is needed.",
+        t!("guide", "Read first: everything Obelisk can do for you (simulations, tests, screenshots, bisect, profiling, mod management) and its rules.", obj(json!({}), &[])),
+        t!("copies", "Test copies and whether a game runs in each.", obj(json!({}), &[])),
+        t!("launch", "Launch a test copy (waits for the bench lock; perf/fps runs queue until the user is away and end \"invalid\" when they return; muted, off-screen, test harness). HARD CAPS: hold <=120 s; a non-perf run is killed 120 s after reaching the world (375 s in all); a perf run that joins a world (world, new_world, test_world, -Doptimal.autobench) 600 s in all from game start, whatever its hold (one with a hold and no world: 240 s + hold); larger timeout/eta are clamped. Split longer work into several runs. Returns a job: use wait; end with kill when no save is needed.",
             obj(json!({ "copy": copy, "owner": st(), "purpose": { "type": "string", "description": "The user's widget line: what the test checks in plain words, under 50 chars, no tags/ids/paths, e.g. \"checking portal view after fill fix\"" },
                 "preset": { "type": "string", "enum": ["crosspc"], "description": "Fixed cross-PC profiling run (perf)" },
                 "eta": { "type": "integer", "description": "Minutes" },
@@ -61,69 +65,71 @@ fn all_tools() -> Value {
                 "gc": { "type": "array", "items": { "type": "string" }, "description": "One -XX:+Use...GC plus tuning (ClassUnloading* too), and optionally -Xms/-Xmx up to 6144m; replaces the profile's" },
                 "diag": { "type": "array", "items": { "type": "string" }, "description": "Read-only JVM diagnostics: -XX:+UnlockDiagnosticVMOptions, -XX:+SafepointTimeout, -XX:SafepointTimeoutDelay=<ms>, -XX:HandshakeTimeout=<ms>, -Xlog:safepoint*=info,handshake*=info:file=<relative path, lands in the copy>" },
                 "perf": { "type": "boolean", "description": "Bench to itself; only when the user asked" },
+                "priority": { "type": "string", "enum": ["t0"], "description": "t0 = something is broken and this run proves the fix: jumps to the head of the bench queue (never stops a running game); every use is logged for the Overseer. Needs reason" },
+                "reason": { "type": "string", "description": "For priority t0: what is broken and what this run proves" },
                 "visual": { "type": "boolean", "description": "A check of what is on screen: 60 fps and the copy's own graphics (else plain tests run lean at 30 fps, fast graphics, render distance 2)" },
                 "shaders": { "type": "boolean", "description": "Keep shaders on (off by default: light test profile)" },
                 "boundless": { "type": "boolean", "description": "Keep Boundless far terrain on (off by default)" },
                 "ab": { "type": "boolean", "description": "A before/after or A/B comparison: bench to itself (else a measured run shares the PC with one other game)" } }), &["copy", "owner", "purpose"])),
-        t("gate", "Full-pack gate in the first free gate copy (gate, gate-2, gate-3), optionally with a candidate jar. cycles <=2, hold <=120; overtime at 720 s.",
+        t!("gate", "Full-pack gate in the first free gate copy (gate, gate-2, gate-3), optionally with a candidate jar. cycles <=2, hold <=120; overtime at 720 s.",
             obj(json!({ "owner": st(), "jar": st(), "replace": { "type": "string", "description": "Glob of the jar(s) it replaces" },
                 "mods": st(), "cycles": int(), "hold": int(), "sync": { "type": "boolean" }, "tag": st(), "loader_version": st() }), &["owner"])),
-        t("play_wait", "Wait until the user's own game is closed (timeout default 50 s); returns closed true/false.", obj(json!({ "timeout": int() }), &[])),
-        t("status", "Active Obelisk jobs in full, plus the last 10 finished ones in short (job=<id> for one in full, all=true for every job).", {
+        t!("play_wait", "Wait until the user's own game is closed (timeout default 50 s); returns closed true/false.", obj(json!({ "timeout": int() }), &[])),
+        t!("status", "Active Obelisk jobs in full, plus the last 10 finished ones in short (job=<id> for one in full, all=true for every job).", {
             let mut s = obj(job(), &[]);
             s["properties"]["all"] = json!({ "type": "boolean" });
             s
         }),
-        t("wait", "Wait for a job to finish or reach a stage (until: window, modsLoaded, titleScreen, inWorld, terrainReady, leaveStart, quit, pressure0..3). timeout default 50, max 600. Samples: C:/mcw/obelisk-runs/<copy>/<job>.samples.jsonl.",
+        t!("wait", "Wait for a job to finish or reach a stage (until: window, modsLoaded, titleScreen, inWorld, terrainReady, leaveStart, quit, pressure0..3). timeout default 50, max 600. Samples: C:/mcw/obelisk-runs/<copy>/<job>.samples.jsonl.",
             obj(json!({ "job": { "type": "integer" }, "timeout": int(), "until": st() }), &["job"])),
-        t("kill", "Fast quit a job's game, no save.", obj(job(), &["job"])),
-        t("heap", "jcmd snapshot of a running launch into <copy>/jfr: histogram (default), dump (.hprof), threads (3 dumps, stuck frames by mod).",
+        t!("kill", "Fast quit a job's game, no save.", obj(job(), &["job"])),
+        t!("heap", "jcmd snapshot of a running launch into <copy>/jfr: histogram (default), dump (.hprof), threads (3 dumps, stuck frames by mod).",
             obj(json!({ "job": { "type": "integer" }, "kind": { "type": "string", "enum": ["histogram", "dump", "threads"] } }), &["job"])),
-        t("mods", "A copy's mods, enabled state and duplicates.", obj(json!({ "copy": copy }), &["copy"])),
-        t("mod_set", "Enable, disable or remove (moved aside, never deleted) a mod file in a copy. Mod changes wait for that game to close.",
+        t!("mods", "A copy's mods, enabled state and duplicates.", obj(json!({ "copy": copy }), &["copy"])),
+        t!("mod_set", "Enable, disable or remove (moved aside, never deleted) a mod file in a copy. Mod changes wait for that game to close.",
             obj(json!({ "copy": copy, "file": st(), "state": { "type": "string", "enum": ["enabled", "disabled", "removed"] } }), &["copy", "file", "state"])),
-        t("mod_add", "Copy a bench .jar into a copy's mods (refused if its mod id is already there).", obj(json!({ "copy": copy, "jar": st() }), &["copy", "jar"])),
-        t("mod_install", "Install from Modrinth (id/slug) or CurseForge (cf:<id>) with dependencies.",
+        t!("mod_add", "Copy a bench .jar into a copy's mods (refused if its mod id is already there).", obj(json!({ "copy": copy, "jar": st() }), &["copy", "jar"])),
+        t!("mod_install", "Install from Modrinth (id/slug) or CurseForge (cf:<id>) with dependencies.",
             obj(json!({ "copy": st(), "project": st(), "version": st(), "loader": st(), "minecraft": st() }), &["copy", "project"])),
-        t("updates", "Which files in a copy have updates, and which are on neither site.", obj(json!({ "copy": st(), "loader": st(), "minecraft": st() }), &["copy"])),
-        t("mod_update", "Update one file to its newest fitting version.", obj(json!({ "copy": st(), "file": st(), "loader": st(), "minecraft": st() }), &["copy", "file"])),
-        t("reports", "A copy's crash reports and logs.", obj(json!({ "copy": copy }), &["copy"])),
-        t("diagnose", "Explain a crash report or log (default latest.log): cause, mods at fault, errors by mod.", obj(json!({ "copy": copy, "file": st() }), &["copy"])),
-        t("log", "Read a log, grep (substring) and tail.", obj(json!({ "copy": copy, "file": st(), "grep": st(), "tail": int() }), &["copy"])),
-        t("game_test", "Whole test in one call: launch, wait for the world, run steps, quit normally; returns stages, per-phase profile, step results, log summary, Lightning. preset basic: visit 4 structures. stress: tests [chests, mobs, hop, flyover]. dyno: Block Dyno's own plan (mode, default quick). scene: 64x64 flat grass, creative, steps start once drawn; script it with steps (summon, frame, punch, shot). Every visual run (shots, summon, frame...) gets a photo world first: time frozen (time: morning|noon|afternoon|evening|night|ticks|cycle, default noon), clear weather, no spawning or hostiles (spawning: true keeps them), player unkillable (protect: false); photo_world: false skips it. Night needs why_night: \"<reason>\" or the result warns. Looks checks: a {shots: {at, dist, poses, label}} step photographs one subject from fixed angles. Same limits as launch; stress/dyno measure <=120 s, queue until the user is away (then run in the background) and end \"invalid\" when they return. background=true: follow with game. title_shot=true: also a screenshot of the title screen (pack logo, menu) before the world opens, in titleShot.",
+        t!("updates", "Which files in a copy have updates, and which are on neither site.", obj(json!({ "copy": st(), "loader": st(), "minecraft": st() }), &["copy"])),
+        t!("mod_update", "Update one file to its newest fitting version.", obj(json!({ "copy": st(), "file": st(), "loader": st(), "minecraft": st() }), &["copy", "file"])),
+        t!("reports", "A copy's crash reports and logs.", obj(json!({ "copy": copy }), &["copy"])),
+        t!("diagnose", "Explain a crash report or log (default latest.log): cause, mods at fault, errors by mod.", obj(json!({ "copy": copy, "file": st() }), &["copy"])),
+        t!("log", "Read a log, grep (substring) and tail.", obj(json!({ "copy": copy, "file": st(), "grep": st(), "tail": int() }), &["copy"])),
+        t!("game_test", "Whole test in one call: launch, wait for the world, run steps, quit normally; returns stages, per-phase profile, step results, log summary, Lightning. preset basic: visit 4 structures. stress: tests [chests, mobs, hop, flyover]. dyno: Block Dyno's own plan (mode, default quick). scene: 64x64 flat grass, creative, steps start once drawn; script it with steps (summon, frame, punch, shot). Every visual run (shots, summon, frame...) gets a photo world first: time frozen (time: morning|noon|afternoon|evening|night|ticks|cycle, default noon), clear weather, no spawning or hostiles (spawning: true keeps them), player unkillable (protect: false); photo_world: false skips it. Night needs why_night: \"<reason>\" or the result warns. Looks checks: a {shots: {at, dist, poses, label}} step photographs one subject from fixed angles. Same limits as launch; stress/dyno measure <=120 s (dyno 600 s in all from game start; stress 240 s + hold), share the bench with at most one other game, run in the background and end \"invalid\" if the user starts playing. background=true: follow with game. title_shot=true: also a screenshot of the title screen (pack logo, menu) before the world opens, in titleShot.",
             obj(json!({ "copy": copy, "owner": st(), "purpose": { "type": "string", "description": "The user's widget line: what the test checks in plain words, under 50 chars, no tags/ids/paths, e.g. \"checking portal view after fill fix\"" },
                 "preset": { "type": "string", "enum": ["basic", "stress", "dyno", "scene"] }, "mode": st(), "tests": strs(),
                 "steps": { "type": "array", "items": { "type": "object" }, "description": "Extra steps (see game)" },
                 "background": { "type": "boolean" }, "scenario_timeout": int(),
                 "test_world": { "type": "object" }, "world": st(), "new_world": st(), "java": int(), "jvm": strs(), "patch_module": st(), "gc": strs(), "diag": strs(), "options": { "type": "object" },
-                "config": { "type": "array", "items": { "type": "object" } }, "add_mods": strs(), "disable_mods": strs(), "perf": { "type": "boolean" }, "visual": { "type": "boolean" }, "title_shot": { "type": "boolean" }, "ab": { "type": "boolean" },
+                "config": { "type": "array", "items": { "type": "object" } }, "add_mods": strs(), "disable_mods": strs(), "perf": { "type": "boolean" }, "visual": { "type": "boolean" }, "title_shot": { "type": "boolean" }, "priority": { "type": "string", "enum": ["t0"], "description": "As in launch: t0 jumps the bench queue, needs reason" }, "reason": st(), "ab": { "type": "boolean" },
                 "shaders": { "type": "boolean", "description": "Keep shaders on (off by default)" }, "boundless": { "type": "boolean", "description": "Keep Boundless far terrain on (off by default)" } }), &["copy", "owner", "purpose"])),
-        t("bisect", "Thanos: find the mod causing a behaviour by halving. start {copy, run: game_test args (owner, purpose, preset, steps), keep: [file prefixes never disabled], suspects?: [files]}: each round runs the scenario with half the suspects off (mods others require stay on) in the background; check game_result and its shots, then answer {present: true|false} or {failed: true}. Also retry, status, stop. ~log2(mods) rounds.",
+        t!("bisect", "Thanos: find the mod causing a behaviour by halving. start {copy, run: game_test args (owner, purpose, preset, steps), keep: [file prefixes never disabled], suspects?: [files]}: each round runs the scenario with half the suspects off (mods others require stay on) in the background; check game_result and its shots, then answer {present: true|false} or {failed: true}. Also retry, status, stop. ~log2(mods) rounds.",
             obj(json!({ "copy": copy, "action": { "type": "string", "enum": ["start", "answer", "retry", "status", "stop"] }, "run": { "type": "object" },
                 "keep": strs(), "suspects": strs(), "present": { "type": "boolean" }, "failed": { "type": "boolean" } }), &["copy", "action"])),
-        t("game", "Talk to a running test game (job). op query: fps, mspt, heap, chunks, entities, player, errors. cmd: run command as the player. scenario: steps [{cmd},{tp:[x,y,z]},{wait:s},{wait_chunks:s},{sample:s},{locate:[ids]},{visit:{count,wait}},{hop},{flyover},{mobs},{chests},{assert:{field,min|max|equals}},{summon:{mob,ai,knockback,nbt,frame,burn}} (faces the camera and is framed, no AI, knockback or burning by default),{frame:\"zombie\"|\"last\"|[x,y,z]|{mob|tag|uuid|pos|box,angle,fill,elevation}} (camera moves to show the whole subject well),{look_at:[x,y,z]|\"zombie\"},{punch:{times,every,shots:[s after each punch],label}},{shot:label | {name,hud,good:false,ready,tries,minFill,expect:{block|target}}} (good shot by default: waits for the world, rejects and retakes blank/black/sky frames; rejects ground/sky aim, dead or underwater player; result \"good\"),{bridge:\"script\"} (MC Control Bridge: screens, widgets, clicks, keys; script language in D:/AI/Claude/Development/MC-Control-Bridge/SPEC.md; needs that mod in the copy),{record:{seconds<=30,label,during:[steps run while recording],frames:\"all\"|N,max}} (frame-by-frame: flicker, colour jumps, stutters, per-region update rate; key frames saved; frames keeps every (Nth) frame as 480x270 PNGs in framesDir, max 900 default, framesFps for lookgate flicker --fps)]. Shots: <copy>/screenshots/obt-<run>-<label>.png, same label = comparable across runs. quit: normal quit. stop: take over a game_test. result: game_test progress or result.",
+        t!("game", "Talk to a running test game (job). op query: fps, mspt, heap, chunks, entities, player, errors. cmd: run command as the player. scenario: steps [{cmd},{tp:[x,y,z]},{wait:s},{wait_chunks:s},{sample:s},{locate:[ids]},{visit:{count,wait}},{hop},{flyover},{mobs},{chests},{assert:{field,min|max|equals}},{summon:{mob,ai,knockback,nbt,frame,burn}} (faces the camera and is framed, no AI, knockback or burning by default),{frame:\"zombie\"|\"last\"|[x,y,z]|{mob|tag|uuid|pos|box,angle,fill,elevation}} (camera moves to show the whole subject well),{look_at:[x,y,z]|\"zombie\"},{punch:{times,every,shots:[s after each punch],label}},{shot:label | {name,hud,good:false,ready,tries,minFill,expect:{block|target}}} (good shot by default: waits for the world, rejects and retakes blank/black/sky frames; rejects ground/sky aim, dead or underwater player; result \"good\"),{bridge:\"script\"} (MC Control Bridge: screens, widgets, clicks, keys; script language in D:/AI/Claude/Development/MC-Control-Bridge/SPEC.md; needs that mod in the copy),{record:{seconds<=30,label,during:[steps run while recording],frames:\"all\"|N,max}} (frame-by-frame: flicker, colour jumps, stutters, per-region update rate; key frames saved; frames keeps every (Nth) frame as 480x270 PNGs in framesDir, max 900 default, framesFps for lookgate flicker --fps)]. Shots: <copy>/screenshots/obt-<run>-<label>.png, same label = comparable across runs. quit: normal quit. stop: take over a game_test. result: game_test progress or result.",
             obj(json!({ "job": { "type": "integer" }, "op": { "type": "string", "enum": ["query", "cmd", "scenario", "quit", "stop", "result"] },
                 "command": st(), "steps": { "type": "array", "items": { "type": "object" } }, "timeout": int() }), &["job", "op"])),
-        t("screenshots", "Newest screenshot paths in a copy.", obj(json!({ "copy": copy, "count": int() }), &["copy"])),
-        t("lightning", "Newest Lightning profiler runs in a copy, summarised, with results.json paths.", obj(json!({ "copy": copy, "count": int() }), &["copy"])),
-        t("timeline", "Load times of a copy's newest sessions (launcher to quit).", obj(json!({ "copy": copy, "count": int() }), &["copy"])),
-        t("app_commands", "Every command the Obelisk app's UI uses, with arguments. Run one with app.", obj(json!({}), &[])),
-        t("app", "Run an Obelisk app command live, as if the user clicked it (args camelCase). Ask the user before anything big or hard to undo.",
+        t!("screenshots", "Newest screenshot paths in a copy.", obj(json!({ "copy": copy, "count": int() }), &["copy"])),
+        t!("lightning", "Newest Lightning profiler runs in a copy, summarised, with results.json paths.", obj(json!({ "copy": copy, "count": int() }), &["copy"])),
+        t!("timeline", "Load times of a copy's newest sessions (launcher to quit).", obj(json!({ "copy": copy, "count": int() }), &["copy"])),
+        t!("app_commands", "Every command the Obelisk app's UI uses, with arguments. Run one with app.", obj(json!({}), &[])),
+        t!("app", "Run an Obelisk app command live, as if the user clicked it (args camelCase). Ask the user before anything big or hard to undo.",
             obj(json!({ "command": st(), "args": { "type": "object" }, "timeout": int() }), &["command"])),
-        t("errors", "Errors Obelisk showed or hit, newest first.", obj(json!({ "limit": int(), "since": { "type": "integer", "description": "ms since 1970" } }), &[])),
-        t("release_submit", "Submit a mod build to its release line. fix = stable: gated, then into every pack with the mod. feature = test build, Odyssey only until promoted. Auto-rollback on a crash naming it.",
+        t!("errors", "Errors Obelisk showed or hit, newest first.", obj(json!({ "limit": int(), "since": { "type": "integer", "description": "ms since 1970" } }), &[])),
+        t!("release_submit", "Submit a mod build to its release line. fix = stable: gated, then into every pack with the mod. feature = test build, Odyssey only until promoted. Auto-rollback on a crash naming it.",
             obj(json!({ "jar": st(), "kind": { "type": "string", "enum": ["fix", "feature"] }, "owner": st(),
                 "notes": st(), "mod": st(), "version": st() }), &["jar", "kind", "owner"])),
-        t("release_status", "Release lines, versions per pack, rollout queue, installs, failures, rollbacks, notices.", obj(json!({}), &[])),
-        t("release_promote", "Promote a test build to stable (rolls out to every pack).",
+        t!("release_status", "Release lines, versions per pack, rollout queue, installs, failures, rollbacks, notices.", obj(json!({}), &[])),
+        t!("release_promote", "Promote a test build to stable (rolls out to every pack).",
             obj(json!({ "mod": st(), "version": st(), "reason": { "type": "string", "enum": ["user-played", "proven-in-td"] } }), &["mod", "version", "reason"])),
-        t("release_pack", "For one pack: rollback (put back the replaced jar), retry (queue a failed rollout again), optout or optin (automatic releases).",
+        t!("release_pack", "For one pack: rollback (put back the replaced jar), retry (queue a failed rollout again), optout or optin (automatic releases).",
             obj(json!({ "action": { "type": "string", "enum": ["rollback", "retry", "optout", "optin"] }, "mod": st(), "pack": st(), "reason": st() }), &["action", "pack"])),
-        t("config_sync", "Settings sync between Odyssey, Test Dummy and Foundation (options.txt per key). The user's own in-game edits spread on their own; edits made with the pack's game closed (yours) wait as pending until approved. action: status (default; pending, recent log), approve or reject (id or all=true), sync (look now).",
+        t!("config_sync", "Settings sync between Odyssey and Test Dummy (options.txt per key). The user's own in-game edits spread on their own; edits made with the pack's game closed (yours) wait as pending until approved. action: status (default; pending, recent log), approve or reject (id or all=true), sync (look now).",
             obj(json!({ "action": { "type": "string", "enum": ["status", "approve", "reject", "sync"] }, "id": int(), "all": { "type": "boolean" } }), &[])),
-        t("copy_pack", "New test copy (in D:/Modding/Claude) from a copy or \"play\". Never copies saves: launch it with new_world=<seed> for a small fresh test world, or pass world=<save name> to bring that one save.",
+        t!("copy_pack", "New test copy (in D:/Modding/Claude) from a copy or \"play\". Never copies saves: launch it with new_world=<seed> for a small fresh test world, or pass world=<save name> to bring that one save.",
             obj(json!({ "from": copy, "to": st(), "world": st(), "owner": st() }), &["from", "to"])),
-        t("new_copy", "New empty test copy (no mods) on any loader the bench has installed, e.g. version=\"1.20.1-forge-47.4.0\" for Forge 1.20.1. A wrong version lists the installed ones. Copies not on 1.21.1 run without the test harness: plain launches and log checks only, and only while the user is away.",
+        t!("new_copy", "New empty test copy (no mods) on any loader the bench has installed, e.g. version=\"1.20.1-forge-47.4.0\" for Forge 1.20.1. A wrong version lists the installed ones. Copies not on 1.21.1 run without the test harness: plain launches and log checks only, and only while the user is away.",
             obj(json!({ "to": st(), "version": st(), "owner": st() }), &["to", "version"])),
     ])
 }
@@ -152,7 +158,7 @@ fn route(name: &str, mut args: Value) -> Result<(String, Value), String> {
     })
 }
 
-/// How long one request may take before the helper gives up on it (Overseer 11-18: with no limit, a connection the
+/// How long one request may take before the helper gives up on it (11-18: with no limit, a connection the
 /// app never answered, e.g. across a restart, hung the helper for good and every later call in that session with it).
 /// wait/play-wait: their own timeout plus a margin; quick reads 30 s; everything else (game_test, launch, copies,
 /// mod installs) 25 min, under the assistant's own 30 min tool limit.

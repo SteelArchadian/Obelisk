@@ -1,6 +1,6 @@
 [package]
 name = "obelisk"
-version = "0.2.215"
+version = "1.0.0-beta.1"
 description = "Obelisk - a CurseForge-style front end for Prism Launcher"
 authors = ["SteelArchadian"]
 license = "GPL-3.0-only"
@@ -17,7 +17,7 @@ crate-type = ["rlib"]  # cdylib/staticlib are for mobile; cdylib exceeds MinGW's
 
 [features]
 # The public build: only the tools that work on any PC (no test bench, release keys or this PC's packs).
-public = []
+public = ["obelisk-core/public"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -39,8 +39,9 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 uiautomation = "0.25.1"
 png = "0.18"
-windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
+windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
 windows-core = "0.62"
+webview2-com = "0.39"
 
 
 

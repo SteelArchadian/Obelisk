@@ -110,6 +110,7 @@ pub async fn cf_signin(app: tauri::AppHandle) -> Result<(), String> {
         b = b.parent(&main).map_err(|e| e.to_string())?;
     }
     let w = b.build().map_err(|e| e.to_string())?;
+    crate::presence::hold(&w);
     crate::presence::show(&w, true, false); // the user clicked Sign in in Obelisk
     watch_signin(app);
     Ok(())
@@ -334,6 +335,7 @@ fn plain(html: &str) -> String {
 pub fn start(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut last = 0u64;
+        let mut seen = false;
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             let a = app.clone();
@@ -344,7 +346,10 @@ pub fn start(app: tauri::AppHandle) {
                 Ok((count, if watching { check(&c, me["id"].as_u64().unwrap_or(0)) } else { 0 }))
             }).await.unwrap_or((0, 0));
             if count > last || replies > 0 { let _ = app.emit("cf-notes", count.max(replies as u64)); }
+            // A new CurseForge message, comment or reply chimes like any social cue (never on the first look: those are old).
+            if (seen && count > last) || replies > 0 { crate::cues::cue(&app, "message"); }
             last = count;
+            seen = true;
             tokio::time::sleep(std::time::Duration::from_secs(CHECK_MINS * 60 - 60)).await;
         }
     });

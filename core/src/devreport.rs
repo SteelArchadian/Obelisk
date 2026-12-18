@@ -10,11 +10,15 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(not(feature = "public"))]
 const SALT: &str = "3da10232690aded9c7bc7b2c0dd7fdf5";
+#[cfg(not(feature = "public"))]
 const ROUNDS: u32 = 200_000;
 /// sha256 of the unlock tag; the tag itself (kept once unlocked) can only be made from the password.
+#[cfg(not(feature = "public"))]
 const CHECK: &str = "f8f846db160830fd392be01269354cdd62371de098e2697a399cb6821f6c20b5";
 /// Tags unlocked before the password changed (0.2.173-0.2.174) stay unlocked.
+#[cfg(not(feature = "public"))]
 const KEPT: &[&str] = &["f2c51b77ef30a9d27b8f085e7f933906ed49b918e8411eab5b22f269c730b949"];
 /// The biggest report text accepted (a long game log); the start and end of anything longer are kept.
 pub const MAX_TEXT: usize = 8 << 20;
@@ -50,6 +54,10 @@ fn unhex(s: &str) -> Vec<u8> {
     (0..s.len() / 2).filter_map(|i| u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()).collect()
 }
 
+#[cfg(feature = "public")]
+fn tag_ok(_tag: &str) -> bool { false }
+
+#[cfg(not(feature = "public"))]
 fn tag_ok(tag: &str) -> bool {
     if tag.len() != 64 { return false }
     let h = hex(&Sha256::digest(unhex(tag)));
@@ -57,6 +65,11 @@ fn tag_ok(tag: &str) -> bool {
 }
 
 /// The unlock tag for this password, or None when it's wrong.
+#[cfg(feature = "public")]
+pub fn unlock(_pw: &str) -> Option<String> { None }
+
+/// The unlock tag for this password, or None when it's wrong.
+#[cfg(not(feature = "public"))]
 pub fn unlock(pw: &str) -> Option<String> {
     let dk = pbkdf2(pw.as_bytes(), &unhex(SALT), ROUNDS);
     let tag = hex(&Sha256::digest([b"obelisk-dev-tag".as_slice(), &dk].concat()));

@@ -17,3 +17,6 @@ tools/themes/birch/inbox/
 # local backup copies
 *.bak-*
 *.bak
+target-pub/
+app/src-tauri/target-pub/
+*.r18*

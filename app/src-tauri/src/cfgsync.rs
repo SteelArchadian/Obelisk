@@ -14,7 +14,8 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 /// The packs kept in step. Test copies live elsewhere and are never synced.
-const PACKS: [&str; 3] = ["Odyssey", "Test Dummy", "Foundation"];
+/// Foundation is read-only history (user 12-05, KB #352): never synced into.
+const PACKS: [&str; 2] = ["Odyssey", "Test Dummy"];
 const OPTIONS: &str = "options.txt";
 /// options.txt keys that belong to one pack: its data version and its own resource packs.
 const SKIP: [&str; 3] = ["version", "resourcePacks", "incompatibleResourcePacks"];
@@ -83,7 +84,16 @@ fn load() -> State {
         let old: Vec<String> = m.keys().filter(|k| !k.contains('|')).cloned().collect();
         for k in old { if let Some(v) = m.remove(&k) { m.insert(dk(&k, OPTIONS), v); } }
     }
+    retire(&mut st);
     st
+}
+
+/// Drop everything saved for a pack no longer synced (Foundation, user 12-05, KB #352): a leftover outbox entry would
+/// still be written into it, and approving a leftover pending change would spread its settings into the live packs.
+fn retire(st: &mut State) {
+    st.base.retain(|k, _| PACKS.contains(&split(k).0));
+    st.outbox.retain(|k, _| PACKS.contains(&split(k).0));
+    st.pending.retain(|p| PACKS.contains(&p.pack.as_str()));
 }
 
 fn save(st: &State) {
@@ -404,7 +414,7 @@ pub fn poll() {
 }
 
 /// Start the background look (every 20 s). Only on this PC's bench setup (the packs are this user's own; another
-/// player with a pack named "Foundation" must never get its settings rewritten), and idle without any of the packs.
+/// player with packs of these names must never get its settings rewritten), and idle without any of the packs.
 pub fn start() {
     if !crate::control::has_bench() { return }
     std::thread::spawn(|| loop {
@@ -464,6 +474,21 @@ pub fn call(args: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_retired_pack_s_saved_entries_are_dropped() {
+        let o = || Opts::from([("fov".into(), "1.0".into())]);
+        let p = |pack: &str| Pending { id: 1, pack: pack.into(), file: OPTIONS.into(), key: "fov".into(), old: None, new: "1.0".into(), seen: String::new() };
+        let mut st = State::default();
+        for k in ["Foundation|options.txt", "Odyssey|options.txt", "Test Dummy|config/a.toml"] {
+            st.base.insert(k.into(), o());
+            st.outbox.insert(k.into(), o());
+        }
+        st.pending = vec![p("Foundation"), p("Odyssey")];
+        retire(&mut st);
+        assert_eq!(st.base.keys().collect::<Vec<_>>(), ["Odyssey|options.txt", "Test Dummy|config/a.toml"]);
+        assert_eq!(st.outbox.keys().collect::<Vec<_>>(), ["Odyssey|options.txt", "Test Dummy|config/a.toml"]);
+        assert_eq!(st.pending.iter().map(|p| p.pack.as_str()).collect::<Vec<_>>(), ["Odyssey"]);
+    }
     #[test]
     fn apply_keeps_order_and_adds_new() {
         let t = "version:3955\nfov:0.0\nkey_key.attack:key.mouse.left\n";

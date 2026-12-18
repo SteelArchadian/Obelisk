@@ -42,6 +42,9 @@ struct TestBench {
     play: String,
     /// More game folders that are never launched or changed (e.g. an older play instance).
     guarded: Vec<PathBuf>,
+    /// More folders whose .jar files the chats built (their mod source folders): mod_add, gate and launch take a jar
+    /// from here as from the test bench (12-05: 26 refusals in two days for build/libs jars).
+    jar_roots: Vec<PathBuf>,
 }
 
 fn tb() -> &'static TestBench {
@@ -81,7 +84,8 @@ pub(crate) fn gate_script() -> String {
     format!("{}/gate.py", tb().scripts)
 }
 pub(crate) fn bench_jar(p: &str) -> Result<PathBuf, String> {
-    mcw_jar(p)
+    // A release goes to every pack: only from the test bench, never from a mod's build folders (12-05 review r5 #14).
+    jar_in(p, false)
 }
 pub(crate) fn game_running(dir: &Path) -> bool {
     game_running_in(dir)
@@ -140,6 +144,9 @@ struct Job {
     /// Launches: screenshots Windows took of the game's window when it stalled ({t, why, path, note}).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     shots: Vec<Value>,
+    /// Launches: the game's sound, read back: "game master=0.0, mixer vol=0 muted=1 (1 session)" (Overseer 12-05).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    audio: String,
 }
 
 #[derive(Default)]
@@ -309,9 +316,11 @@ pub fn start(app: tauri::AppHandle) {
     // The folder is inside the user's profile, which only that user (and admins) can read. No ACL
     // rewriting: antivirus heuristics treat programs that strip inheritance as suspicious.
     let info = json!({ "port": port, "token": token, "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION") });
-    if std::fs::write(dir.join("control.json"), serde_json::to_vec_pretty(&info).unwrap()).is_err() {
+    let bytes = serde_json::to_vec_pretty(&info).unwrap();
+    if std::fs::write(dir.join("control.json"), &bytes).is_err() {
         return;
     }
+    let _ = INFO.set(bytes);
     if tb_ready().is_ok() {
         let _ = std::fs::create_dir_all(tb().root.join("obelisk").join("jobs"));
     }
@@ -324,6 +333,12 @@ pub fn start(app: tauri::AppHandle) {
         // Submitted again in their old order, so they wait for the bench lock about where they were.
         let (app, jobs) = (app.clone(), jobs.clone());
         std::thread::spawn(move || for (id, tool, args) in again {
+            // A T0 skip was used (and logged) when the job was first queued: submitted again it waits its normal turn,
+            // instead of using the chat's hourly quota twice or being refused by the bench lock (T0 review r3 #7).
+            let (args, was_t0) = without_t0(args);
+            if was_t0 {
+                audit(&tool, &args, &format!("job {id} submitted again after a restart without its T0 skip (used before the restart)"));
+            }
             journal::REUSE.with(|r| r.set(Some(id)));
             let r = dispatch(&tool, &args, &jobs, &app);
             journal::REUSE.with(|r| r.set(None));
@@ -378,6 +393,34 @@ fn hold_for_update(jobs: &Shared, id: u32) {
         update(jobs, id, |j| if j.detail != KILLED { j.detail = "waiting for the Obelisk update to install; this run starts again right after".into() });
         std::thread::sleep(Duration::from_secs(5));
     }
+}
+
+/// The user's red stop button (KB #355): the job waits, queued, while it is on and starts once it says false. False
+/// when the job was killed while waiting.
+fn hold_for_stop(jobs: &Shared, id: u32) -> bool {
+    use obelisk_core::mcstop;
+    let go = mcstop::hold(&mcstop::path(), Duration::from_secs(5), || {
+        let mut alive = true;
+        update(jobs, id, |j| if j.detail == KILLED { alive = false } else { j.detail = mcstop::HELD.into() });
+        alive
+    });
+    if go { update(jobs, id, |j| if j.detail == mcstop::HELD { j.detail.clear() }); }
+    go
+}
+
+fn is_killed(jobs: &Shared, id: u32) -> bool {
+    let mut k = false;
+    update(jobs, id, |j| k = j.detail == KILLED);
+    k
+}
+
+/// What control.json said at start (its port and token: the server keeps listening).
+static INFO: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+/// control.json again after `stop` when Obelisk keeps running after all (an update that failed to install): the
+/// server never stopped listening, the chats only need to find it.
+pub fn restore() {
+    if let Some(b) = INFO.get() { let _ = std::fs::write(token_dir().join("control.json"), b); }
 }
 
 /// Remove the token when Obelisk quits, so stale files don't point at a dead port.
@@ -529,9 +572,41 @@ fn plain_name(n: &str, what: &str) -> Result<(), String> {
 }
 
 /// Free text for the bench lock and the audit log.
+/// priority "t0" (Overseer 12-05): something is broken and this run proves the fix, so its ticket goes to the head of
+/// the bench queue (benchlock --t0, which logs every use for the Overseer's audit). It never stops a running game.
+/// A reason is required; any other priority is refused rather than ignored.
+/// The job's arguments without priority and reason, and whether it had them.
+fn without_t0(mut args: Value) -> (Value, bool) {
+    let had = args.as_object_mut().map(|o| o.remove("priority").is_some() | o.remove("reason").is_some()).unwrap_or(false);
+    (args, had)
+}
+
+fn t0_reason(args: &Value) -> Result<Option<String>, String> {
+    let p = match args.get("priority") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_str().ok_or("priority must be a string: the only one is \"t0\"")?),
+    };
+    match p {
+        None if args.get("reason").is_some_and(|v| !v.is_null()) => Err("reason is only for priority \"t0\"; give priority \"t0\" too, or drop the reason".into()),
+        None => Ok(None),
+        Some("t0") => {
+            let r = match args.get("reason") { None | Some(Value::Null) => "", Some(v) => v.as_str().ok_or("reason must be text")?.trim() };
+            if r.chars().count() < 8 { return Err("priority \"t0\" needs a reason: what is broken and what this run proves".into()) }
+            if r.starts_with('-') { return Err("the t0 reason can't start with '-': say in words what is broken".into()) }
+            // The bench lock wants two or more words of 3+ letters; refuse here with the same rule, before the run queues (T0 review r2 #10).
+            let words = r.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| w.len() >= 3).count();
+            if words < 2 { return Err("the t0 reason needs words: say what is broken and what this run proves".into()) }
+            Ok(Some(label(r, "reason")?))
+        }
+        Some(p) => Err(format!("priority \"{p}\" is unknown: the only one is \"t0\" (a broken thing, with a reason)")),
+    }
+}
+
 fn label(n: &str, what: &str) -> Result<String, String> {
-    let ok = !n.is_empty() && n.len() <= 80 && n.chars().all(|c| c.is_alphanumeric() || " ._-()/:,+".contains(c));
-    if ok { Ok(n.to_string()) } else { Err(format!("{what} may use letters, digits, spaces and . _ - ( ) / : , + (max 80)")) }
+    // ? ! ' ; are plain sentence punctuation (12-05: "do dirt squares go?" was refused); the text is passed as an
+    // argument, never through a shell, and the widget shows it as text.
+    let ok = !n.is_empty() && n.len() <= 80 && n.chars().all(|c| c.is_alphanumeric() || " ._-()/:,+?!';".contains(c));
+    if ok { Ok(n.to_string()) } else { Err(format!("{what} may use letters, digits, spaces and . _ - ( ) / : , + ? ! ' ; (max 80)")) }
 }
 
 /// The test's line in the user's bench widget (user 11-18, KB #194): a plain summary of what it checks, as
@@ -559,6 +634,21 @@ fn plain_purpose(p: &str) -> Result<String, String> {
     let bad: Vec<&str> = what.split_whitespace().filter(|w| code(w)).take(4).collect();
     if !bad.is_empty() { return Err(format!("no build tags, ids, paths or code words in purpose: {}.{eg}", bad.join(" "))) }
     Ok(what)
+}
+
+/// The bench-lock label as benchlock.label_problem will judge it, checked when the job is submitted (Overseer 12-05:
+/// an owner like "Encounters - x" made "x - purpose" over 50 chars, refused only after queueing, losing the slot).
+fn queue_label_ok(full: &str) -> Result<(), String> {
+    let Some((chat, what)) = full.split_once(" - ") else { return Err("owner must be your chat name".into()) };
+    let what = what.trim();
+    let what = what.strip_suffix("(obelisk)").map(str::trim_end).unwrap_or(what);
+    if what.to_lowercase().starts_with("gate ") { return Ok(()) }
+    let n = what.chars().count();
+    if n > 50 {
+        return Err(format!("the bench queue label \"{what}\" is {n} chars; the limit is 50 (the user's widget line). Give owner as just \
+            your chat name (\"{}\"), and a shorter purpose", chat.trim()));
+    }
+    Ok(())
 }
 
 fn canon(p: &Path) -> Option<PathBuf> {
@@ -620,14 +710,20 @@ fn changed(dir: &Path, what: &str) {
     }
 }
 
-/// A file the user's chats built: must be a .jar in the test bench.
-fn mcw_jar(p: &str) -> Result<PathBuf, String> {
+/// A file the user's chats built: must be a .jar in the test bench (or a mod's own folders, `jar_roots`).
+fn mcw_jar(p: &str) -> Result<PathBuf, String> { jar_in(p, true) }
+
+fn jar_in(p: &str, mod_folders: bool) -> Result<PathBuf, String> {
     let c = canon(Path::new(p)).ok_or_else(|| format!("{p} doesn't exist"))?;
     let roots: Vec<PathBuf> = copy_roots().into_iter().filter_map(canon).collect();
     if roots.is_empty() { return Err("the test bench folder is missing".into()) }
+    let more: Vec<PathBuf> = if mod_folders { tb().jar_roots.iter().filter_map(|r| canon(r)).collect() } else { Vec::new() };
     let is_jar = c.extension().is_some_and(|e| e.eq_ignore_ascii_case("jar"));
-    if !roots.iter().any(|r| c.starts_with(r)) || !is_jar || !c.is_file() {
-        return Err("the jar must be a .jar file in the test bench".into());
+    if !roots.iter().chain(&more).any(|r| c.starts_with(r)) || !is_jar || !c.is_file() {
+        let also: Vec<String> = if mod_folders { tb().jar_roots.iter().map(|r| r.display().to_string()).collect() } else { Vec::new() };
+        return Err(if also.is_empty() { "the jar must be a .jar file in the test bench".into() } else {
+            format!("the jar must be a .jar file in the test bench or in {}", also.join(", "))
+        });
     }
     Ok(c)
 }
@@ -769,7 +865,9 @@ fn jvm_props(args: &Value) -> Result<Vec<String>, String> {
 
 /// patch_module: one JDK class patch jar for test runs (Optimal's Resolver fix, 13.7 s -> 0.19 s module graph).
 /// Only jars in the speedloader jdkpatch folder; added as --patch-module=java.base=<jar> on Java 21, or Java 25 for jars named *-25.jar.
-const PATCH_DIR: &str = r"C:\mcw\speedloader\jdkpatch";
+/// Bench-only text and paths: the public build keeps none of it (no private paths or chat names in the exe).
+macro_rules! bench_only { ($e:expr) => { if cfg!(feature = "public") { String::new() } else { $e } }; }
+const PATCH_DIR: &str = if cfg!(feature = "public") { "" } else { r"C:\mcw\speedloader\jdkpatch" };
 fn patch_module(args: &Value) -> Result<Option<String>, String> {
     let Some(v) = args.get("patch_module").filter(|v| !v.is_null()) else { return Ok(None) };
     let p = v.as_str().ok_or("patch_module must be a jar path")?;
@@ -1210,8 +1308,27 @@ fn play_wait(args: &Value) -> Result<Value, String> {
     }
 }
 
+/// The end of a job this Obelisk no longer holds (it finished before the last restart), from the audit log's
+/// `launch-end {"job":N} -> state: detail` line. Chats waited on such jobs and got "no such job" (12-04: 8 times).
+fn ended_earlier(id: u32) -> Option<Value> {
+    use std::io::BufRead;
+    let f = std::fs::File::open(tb().root.join("obelisk").join("audit.log")).ok()?;
+    let key = format!(" launch-end {{\"job\":{id}}} -> ");
+    let line = std::io::BufReader::new(f).lines().map_while(Result::ok).filter(|l| l.contains(&key)).last()?;
+    let (at, rest) = line.split_once(&key)?;
+    let (state, detail) = rest.split_once(": ").unwrap_or((rest, ""));
+    Some(json!({ "id": id, "state": state, "detail": detail, "ended": at,
+        "note": "ended before Obelisk last restarted; this is its result from the audit log" }))
+}
+
 fn wait(args: &Value, jobs: &Shared) -> Result<Value, String> {
-    let id = args.get("job").and_then(|j| j.as_u64()).ok_or("missing \"job\"")? as u32;
+    let id = args.get("job").and_then(|j| j.as_u64())
+        .ok_or("missing \"job\": pass the id that launch or game_test returned (status lists the jobs)")? as u32;
+    if !(**jobs).0.lock().unwrap().list.contains_key(&id) {
+        if let Some(v) = ended_earlier(id) {
+            return Ok(v);
+        }
+    }
     let secs = num(args, "timeout", 600, 1, 3600)?;
     let (m, cv) = &**jobs;
     let deadline = Instant::now() + Duration::from_secs(secs);
@@ -1247,8 +1364,8 @@ pub(crate) fn game_test(args: &Value, jobs: &Shared) -> Result<Value, String> {
         o.insert("stop_if_playing".into(), json!(true));
         // Measured runs: 120 s in the world at most and the bench to themselves, like perf runs (launch reads this).
         o.insert("measured".into(), json!(true));
-        // Block Dyno has no hold (it quits itself): its limit is the load allowance plus 120 s.
-        if dyno { o.insert("timeout".into(), json!(LOAD_ALLOWANCE + SMOKE_HOLD)); }
+        // Block Dyno has no hold (it quits itself): it gets the perf wall, since a full pack can take 320 s just to load.
+        if dyno { o.insert("timeout".into(), json!(PERF_WALL)); }
     }
     let scene = preset.as_deref() == Some("scene");
     // scene: a small flat grass world with time, weather and spawning frozen, for scripted situations (summon, punch,
@@ -1275,7 +1392,7 @@ pub(crate) fn game_test(args: &Value, jobs: &Shared) -> Result<Value, String> {
     }
     steps.extend(o.remove("steps").and_then(|s| s.as_array().cloned()).unwrap_or_default());
     let purpose = o.get("purpose").and_then(Value::as_str).unwrap_or_default().to_string();
-    // stress and dyno are perf runs in length.
+    // stress and dyno are measured runs (dyno gets the perf wall; stress keeps 240 s + hold).
     let long = preset.as_deref().is_some_and(|p| p == "stress" || p == "dyno");
     if room_hot() && (long || o.get("perf").and_then(Value::as_bool).unwrap_or(false) || o.contains_key("dyno")) {
         return Err(HOT_REFUSAL.into());
@@ -1529,6 +1646,16 @@ fn run_test(id: u32, steps: Vec<Value>, scenario_timeout: u64, dyno: bool, title
     if dyno { scenario = dyno_result(dir, done["started"].as_u64().unwrap_or(0)) }
     // A failed scenario ends the game early (Obelisk quits it); say so in the detail, not only deep in the result.
     let mut detail = done["detail"].clone();
+    // The test player died (12-05 Hillside: "the walk input stops after about 1 s" was death at the world border):
+    // movement, keys and probes stop then, so it leads the detail instead of hiding in the log.
+    let died = std::fs::read(dir.join("logs").join("latest.log")).map(|b| player_deaths(&String::from_utf8_lossy(&b))).unwrap_or_default();
+    if let Some(first) = died.first() {
+        let why = format!("the test player died ({first}){}: moves, keys and probes stop from then on",
+            if died.len() > 1 { format!(", {} times in all", died.len()) } else { String::new() });
+        let d = match detail.as_str() { Some(d) if !d.is_empty() => format!("{why}; {d}"), _ => why };
+        update(jobs, id, |j| j.detail = d.clone());
+        detail = json!(d);
+    }
     if scenario["ok"] == false {
         let why = format!("scenario failed{}: {}",
             scenario["failedStep"].as_u64().map(|n| format!(" at step {n}")).unwrap_or_default(),
@@ -1538,7 +1665,21 @@ fn run_test(id: u32, steps: Vec<Value>, scenario_timeout: u64, dyno: bool, title
         detail = json!(d);
     }
     Ok(json!({ "job": id, "state": done["state"], "detail": detail, "scenarioOk": scenario["ok"] != false, "stages": stages, "profile": profile,
-        "titleShot": title, "scenario": scenario, "log": log, "lightning": lightning }))
+        "titleShot": title, "scenario": scenario, "log": log, "lightning": lightning, "playerDied": died, "audio": done["audio"] }))
+}
+
+/// The test player's death messages in a game log, with their time: "[02:00:04] ObeliskTest left the confines of
+/// this world". Every system chat line that starts with the player's name is one, except joins, leaves and
+/// advancements (chat the player sends reads "<ObeliskTest> ...").
+fn player_deaths(log: &str) -> Vec<String> {
+    const NOT: &[&str] = &["joined the game", "left the game", "has made the advancement", "has completed the challenge",
+        "has reached the goal", "is now known as"];
+    log.lines().filter_map(|l| {
+        let (_, msg) = l.split_once("[CHAT] ObeliskTest ")?;
+        if NOT.iter().any(|n| msg.starts_with(n)) { return None }
+        let time = l.strip_prefix('[').and_then(|r| r.split_once(']')).map(|(t, _)| format!("[{t}] ")).unwrap_or_default();
+        Some(format!("{time}ObeliskTest {}", msg.trim_end()))
+    }).take(20).collect()
 }
 
 /// Block Dyno's newest result from this run, per phase in short (its full result.json and summary.md stay on disk).
@@ -1627,6 +1768,32 @@ fn max_hold(_purpose: &str, _perf: bool) -> u64 {
 fn run_cap(measured: bool, asked: u64) -> u64 {
     asked.min(if measured { PERF_WALL } else { LOAD_ALLOWANCE + IN_WORLD_CAP + QUIT_GRACE })
 }
+/// The hard wall clock from game start: load allowance plus the hold, never past RUN_WALL; with no hold, the time
+/// limit. A long run (a perf run that joins a world, or Block Dyno) gets PERF_WALL whatever its hold: full Odyssey
+/// takes ~320 s to reach the world, so 240 s + hold killed perf runs at 340-360 s before they could measure (Overseer,
+/// jobs 6291 and 6357, 2026-12-05). A smaller asked limit still wins, but never below the load allowance plus the
+/// hold. Other measured runs keep 240 s + hold.
+fn run_wall(hold: Option<u64>, timeout: u64, asked: bool, measured: bool, long: bool) -> u64 {
+    let t = match hold {
+        Some(h) if long && measured => timeout.max(LOAD_ALLOWANCE + h),
+        Some(h) => {
+            let wall = (LOAD_ALLOWANCE + h).min(RUN_WALL);
+            if asked { wall.min(timeout.max(h + 60)) } else { wall }
+        }
+        None => timeout,
+    };
+    run_cap(measured, t)
+}
+/// benchlock.py's slots (SLOT_MAX, SLOT_MAX_PERF): an eta over the slot is refused. Only a shared measured run passes
+/// --measured, so an exclusive one (perf, GC A/B, ab) gets the 10-minute slot.
+const BENCH_SLOT: u64 = 10;
+const BENCH_SLOT_MEASURED: u64 = 12;
+/// The eta (minutes) a run asks the bench lock for. A measured run's slot covers its whole wall (a shared hold past
+/// eta + 3 min earns a cooldown), clamped to its slot so it is never refused; others never ask past their wall.
+fn bench_eta(eta: u64, timeout: u64, measured: bool, exclusive: bool) -> u64 {
+    let slot = if measured && !exclusive { BENCH_SLOT_MEASURED } else { BENCH_SLOT };
+    if measured { eta.max(timeout.div_ceil(60) + 1).min(slot) } else { eta.min(timeout.div_ceil(60) + 1).min(slot) }
+}
 /// A run cut short because the user started playing: its numbers don't count.
 const INVALID: &str = "invalid";
 
@@ -1703,7 +1870,7 @@ fn snapshot(jcmd: &Path, pid: u32, out: &Path, kind: &str) -> Result<Value, Stri
             let mut dumps = vec![];
             for i in 0..3 {
                 if i > 0 { std::thread::sleep(Duration::from_millis(1500)); }
-                dumps.push(run(&["Thread.print"])?);
+                dumps.push(run(&["Thread.print", "-l"])?);
             }
             let file = out.join(format!("threads-{}.txt", now()));
             std::fs::write(&file, dumps.join("\n\n==== next sample ====\n\n")).map_err(|e| e.to_string())?;
@@ -1817,7 +1984,7 @@ fn new_job(jobs: &Shared, kind: &str, copy: &str, owner: &str, output: String) -
     };
     journal::created(id);
     l.list.insert(id, Job { id, kind: kind.into(), copy: copy.into(), owner: owner.into(), state: "queued".into(), pid: None,
-        started: now(), ended: None, detail: String::new(), output, helper_pid: None, java: None, events: vec![], now: Value::Null, hooks: vec![], shots: vec![] });
+        started: now(), ended: None, detail: String::new(), output, helper_pid: None, java: None, events: vec![], now: Value::Null, hooks: vec![], shots: vec![], audio: String::new() });
     cv.notify_all();
     id
 }
@@ -1830,7 +1997,7 @@ pub(crate) fn python() -> Command {
 
 fn bench(args: &[&str]) -> Command {
     let mut c = python();
-    c.arg(format!("{}/benchlock.py", tb().scripts)).args(args);
+    c.arg(format!("{}/{}", tb().scripts, if cfg!(feature = "public") { "" } else { "benchlock.py" })).args(args);
     c
 }
 
@@ -2044,6 +2211,10 @@ const TEST_RENDER_DISTANCE: &str = "6";
 
 /// Properties that make a launch an FPS measurement (Lightning captures, pack and load benchmarks).
 const FPS_PROPS: &[&str] = &["-Dlightning.capture", "-Dpackbench.", "-Dspeedloader.autobench"];
+/// Optimal joins a world for -Doptimal.autobench (its documented name) or the older -Dspeedloader.autobench.
+fn autobench_prop(a: &str) -> bool {
+    a.starts_with("-Dspeedloader.autobench") || a.starts_with("-Doptimal.autobench")
+}
 /// Packbench settings that only set up a picture (a scene, a world, screenshots), not a measurement: they need a drawn
 /// frame (parked off-screen, full size) but run like any quick test (Overseer, 2026-11-07).
 const CAPTURE_PROPS: &[&str] = &["-Dpackbench.shots", "-Dpackbench.scene", "-Dpackbench.world", "-Dpackbench.tag", "-Dpackbench.idleTicks"];
@@ -2062,7 +2233,7 @@ const VISUAL_FPS: &str = "60";
 /// The user's room heat switch (C:\mcw\state\heat.json, set only by the user, KB #169): "hot" means keep the PC
 /// cool. No file (any other PC) means normal limits.
 fn room_hot() -> bool {
-    std::fs::read_to_string(r"C:\mcw\state\heat.json").ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    std::fs::read_to_string(bench_only!(r"C:\mcw\state\heat.json".to_string())).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .is_some_and(|v| v["mode"].as_str().is_some_and(|m| m.eq_ignore_ascii_case("hot")))
 }
 const HOT_REFUSAL: &str = "the room is in hot mode (keep the PC cool): perf, profiling and Block Dyno runs are off until the user switches it back";
@@ -2099,7 +2270,7 @@ fn today_ymd() -> String {
 
 /// The Underling's exception for this copy in C:/mcw/state/test-exceptions.json ({heap_gb, full, rd, until}), if current.
 fn test_exception(dir: &Path) -> Option<Value> {
-    let all: Value = serde_json::from_str(&std::fs::read_to_string(r"C:\mcw\state\test-exceptions.json").ok()?).ok()?;
+    let all: Value = serde_json::from_str(&std::fs::read_to_string(bench_only!(r"C:\mcw\state\test-exceptions.json".to_string())).ok()?).ok()?;
     let norm = |p: &str| p.trim_start_matches(r"\\?\").replace('/', "\\").trim_end_matches('\\').to_lowercase();
     let want = norm(&dir.to_string_lossy());
     let today = today_ymd();
@@ -2316,11 +2487,28 @@ use prism::loaderid::{drop_plain_game_jar, loader_id, plain_version};
 
 /// The Minecraft version a copy runs (its loader's inheritsFrom), else the harness one.
 fn copy_mc(dir: &Path) -> String {
-    let v = loader_version(dir);
-    std::fs::read(Path::new(&tb().install).join("versions").join(&v).join(format!("{v}.json"))).ok()
+    loader_mc(&loader_version(dir)).unwrap_or_else(|| HARNESS_MC.into())
+}
+
+/// The Minecraft version an installed loader runs (its inheritsFrom), if it says.
+fn loader_mc(v: &str) -> Option<String> {
+    std::fs::read(Path::new(&tb().install).join("versions").join(v).join(format!("{v}.json"))).ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .and_then(|j| j["inheritsFrom"].as_str().filter(|m| plain_version(m)).map(String::from))
-        .unwrap_or_else(|| HARNESS_MC.into())
+}
+
+/// "neoforge-21.1.265 (1.21.1)": what to pick from, with the Minecraft version each runs.
+fn with_mc(loaders: &[String]) -> Vec<String> {
+    loaders.iter().map(|l| match loader_mc(l) { Some(m) => format!("{l} (Minecraft {m})"), None => l.clone() }).collect()
+}
+
+/// The installed loader a new_copy version names: the exact name, or the name with the Minecraft version in front
+/// ("1.21.1-neoforge-21.1.265" is neoforge-21.1.265 when that runs 1.21.1). 12-05: 5 of 14 refusals were this.
+fn installed_loader(asked: &str, loaders: &[String], mc_of: impl Fn(&str) -> Option<String>) -> Option<String> {
+    if !plain_version(asked) { return None }
+    if loaders.iter().any(|l| l == asked) { return Some(asked.to_string()) }
+    let (mc, rest) = asked.split_once('-')?;
+    loaders.iter().find(|l| l.as_str() == rest && mc_of(l).as_deref() == Some(mc)).cloned()
 }
 
 /// new_copy: an empty test copy on any loader the bench has installed (no mods; add them with mod_add/mod_install).
@@ -2335,10 +2523,9 @@ fn new_copy(args: &Value) -> Result<Value, String> {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| (n.contains("forge") || n.contains("fabric")) && versions.join(n).join(format!("{n}.json")).is_file())
         .collect();
-    let version = need(args, "version")?.to_string();
-    if !plain_version(&version) || !loaders.contains(&version) {
-        return Err(format!("version must be one the bench has installed: {}", loaders.join(", ")));
-    }
+    let asked = need(args, "version")?.to_string();
+    let version = installed_loader(&asked, &loaders, loader_mc)
+        .ok_or_else(|| format!("version must be one the bench has installed: {}", with_mc(&loaders).join(", ")))?;
     let taken = |d: PathBuf| d.exists() && std::fs::read_dir(&d).map(|mut d| d.next().is_some()).unwrap_or(true);
     if copy_roots().into_iter().any(|r| taken(r.join(&to_name))) {
         return Err(format!("{to_name} already exists in the test bench; pick a new name"));
@@ -2399,6 +2586,8 @@ fn launch(args: &Value, jobs: &Shared) -> Result<Value, String> {
     let purpose = plain_purpose(&label(need(args, "purpose")?, "purpose")?)?;
     let eta = num(args, "eta", 5, 1, 30)?;
     let timeout = num(args, "timeout", MAX_TIMEOUT, 60, MAX_TIMEOUT)?;
+    let t0 = t0_reason(args)?;
+    queue_label_ok(&format!("{owner} - {purpose}"))?;
     // Always in the background (user, 2026-10-24): "park": false is no longer honoured.
     let mut extra = jvm_props(args)?;
     let patch = patch_module(args)?;
@@ -2513,7 +2702,7 @@ fn launch(args: &Value, jobs: &Shared) -> Result<Value, String> {
     let perf_run = args.get("perf").and_then(|v| v.as_bool()).unwrap_or(false);
     // game_test records Lightning on every run it can: that alone doesn't make it a measured run.
     let auto_profile = args.get("auto_profile").and_then(|v| v.as_bool()).unwrap_or(false);
-    let fps_props = extra.iter().any(|a| fps_prop(a) && !a.starts_with("-Dspeedloader.autobench")
+    let fps_props = extra.iter().any(|a| fps_prop(a) && !autobench_prop(a)
         && !(auto_profile && a.starts_with("-Dlightning.")));
     let measured = perf_run || fps_props || args.get("measured").and_then(|v| v.as_bool()).unwrap_or(false);
     // Hot room (KB #169): nothing that runs the GPU flat out or profiles.
@@ -2536,7 +2725,7 @@ fn launch(args: &Value, jobs: &Shared) -> Result<Value, String> {
         hold = Some(hold.map_or(h, |o: u64| o.max(h)));
     }
     // An autobench run without Optimal would sit on the title screen until the hang check (Overseer, 2026-11-03).
-    if extra.iter().any(|a| a.starts_with("-Dspeedloader.autobench")) {
+    if extra.iter().any(|a| autobench_prop(a)) {
         let autobench = |n: &str| { let n = n.to_lowercase(); (n.starts_with("optimal") || n.starts_with("speedloader")) && n.ends_with(".jar") };
         // One set aside by disable_mods doesn't count: the run would load without it (Reinforcements job 12, 2026-11-06).
         let off: Vec<String> = args.get("disable_mods").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_lowercase).collect();
@@ -2547,17 +2736,12 @@ fn launch(args: &Value, jobs: &Shared) -> Result<Value, String> {
             .any(|p| Path::new(p).file_name().is_some_and(|f| autobench(&f.to_string_lossy())));
         if !in_mods && !added { return Err(format!("no autobench mod (Optimal) in copy {name}")) }
     }
-    // The hard wall clock: load allowance plus the hold, never past RUN_WALL; with no hold, the time limit.
-    let timeout = match hold {
-        Some(h) => {
-            let wall = (LOAD_ALLOWANCE + h).min(RUN_WALL);
-            if args.get("timeout").is_some_and(|v| !v.is_null()) { wall.min(timeout.max(h + 60)) } else { wall }
-        }
-        None => timeout,
-    };
-    let timeout = run_cap(measured, timeout);
+    // The perf wall only for a perf run that joins a world (one with no world would sit on the title screen holding
+    // the bench) or Block Dyno, which quits by itself.
+    let long = (perf_run && extra.iter().any(|a| autobench_prop(a)))
+        || extra.iter().any(|a| a.starts_with("-Dblockdyno"));
+    let timeout = run_wall(hold, timeout, args.get("timeout").is_some_and(|v| !v.is_null()), measured, long);
     let world_cap = (!measured).then_some(IN_WORLD_CAP);
-    let eta = eta.min(timeout.div_ceil(60) + 1);
     let (mut java, mut cmd) = game_command(&dir, &extra)?;
     // The pack's own Java and JVM settings (its profile in Prism), unless the run asks for a bench Java.
     let profile = copy_source(&name);
@@ -2589,6 +2773,7 @@ fn launch(args: &Value, jobs: &Shared) -> Result<Value, String> {
             _ => return Err(format!("patch_module is for Java 21 or 25; this run uses Java {}", major.map_or("?".into(), |m| m.to_string()))),
         }
     }
+    // The bench's own copy of this Java is made in run_game once the bench lock is held (r9 #18).
     profile.apply(&mut cmd);
     if let Some(jar) = &patch { cmd.insert(0, format!("--patch-module=java.base={jar}")); }
     // Tells the game itself not to take the focus when its window appears (Optimal reads it: GLFW focus-on-show off,
@@ -2641,12 +2826,12 @@ fn launch(args: &Value, jobs: &Shared) -> Result<Value, String> {
     let mods = std::fs::read_dir(dir.join("mods")).into_iter().flatten().flatten()
         .filter(|e| e.file_name().to_string_lossy().to_lowercase().ends_with(".jar")).count();
     if mods > FULL_PACK_MODS && exc.as_ref().is_none_or(|e| e["full"].as_bool() != Some(true)) {
-        return Err(format!("copy {name} is a full pack ({mods} mods): test in a small pack with only the mods the test needs (copy_pack), or ask the Underling to clear this copy in C:/mcw/state/test-exceptions.json (KB #171)"));
+        return Err(bench_only!(format!("copy {name} is a full pack ({mods} mods): test in a small pack with only the mods the test needs (copy_pack), or ask the Underling to clear this copy in C:/mcw/state/test-exceptions.json (KB #171)")));
     }
     let heap_cap = exc.as_ref().and_then(|e| e["heap_gb"].as_f64()).filter(|g| *g >= 1.0).map_or(if perf_run { PERF_HEAP_MB } else { LEAN_HEAP_MB }, |g| (g * 1024.0) as u64);
     let asked = |a: &str| extra.iter().any(|x| x == a) || gc_used.as_deref().is_some_and(|g| g.split(' ').any(|x| x == a));
     if let Some(a) = cmd.iter().find(|a| heap_flag(a).is_some_and(|(k, v)| k == "-Xmx" && v.is_none_or(|m| m > heap_cap)) && asked(a)) {
-        return Err(format!("{a}: test heaps go up to {heap_cap}m (KB #171); the Underling can clear a bigger one for this copy in C:/mcw/state/test-exceptions.json"));
+        return Err(bench_only!(format!("{a}: test heaps go up to {heap_cap}m (KB #171); the Underling can clear a bigger one for this copy in C:/mcw/state/test-exceptions.json")));
     }
     // The profile's own heap (a pack's 6 GB) comes down to the cap for tests; no -Xmx at all would mean a quarter of RAM.
     cmd.retain(|a| !heap_flag(a).is_some_and(|(k, v)| (k == "-Xmx" || k == "-Xms") && v.is_none_or(|m| m > heap_cap)));
@@ -2699,15 +2884,18 @@ fn launch(args: &Value, jobs: &Shared) -> Result<Value, String> {
     let perf = args.get("perf").and_then(|v| v.as_bool()).unwrap_or(false);
     let exclusive = measured && (perf || gc_used.is_some() || args.get("ab").and_then(|v| v.as_bool()).unwrap_or(false));
     let measured_shared = measured && !exclusive;
+    let eta = bench_eta(eta, timeout, measured, exclusive);
     let stop_if_playing = measured || args.get("stop_if_playing").and_then(|v| v.as_bool()).unwrap_or(false);
     let reply_gc = gc_used.clone();
     // Only measurements uncap frames. Joining a world (autobench) is how every game_test gets in, so it isn't one
     // (Overseer blind test, run 616: check runs were left at 260 fps).
     let fps_run = measured;
-    std::thread::spawn(move || run_game(jobs, id, dir, lock, eta, timeout, world_cap, render, perf, exclusive, measured_shared, stop_if_playing, java, cmd, swap, new_world, hooks, gc_used, set, !crosspc, build_world, fps_run));
-    let lock_note = if exclusive { format!("comparison run: queued until the user is away (benchlock.py away), as \"{owner} - {purpose}\"") }
+    let is_t0 = t0.is_some();
+    std::thread::spawn(move || run_game(jobs, id, dir, lock, t0, eta, timeout, world_cap, render, perf, exclusive, measured_shared, stop_if_playing, java, cmd, swap, new_world, hooks, gc_used, set, !crosspc, build_world, fps_run));
+    let lock_note = if exclusive { bench_only!(format!("comparison run: queued until the user is away (benchlock.py away), as \"{owner} - {purpose}\"")) }
         else if measured_shared { format!("measured run: shares the PC with at most one other game, as \"{owner} - {purpose}\"") }
         else { format!("waiting for the bench lock as \"{owner} - {purpose}\"") };
+    let lock_note = if is_t0 { bench_only!(format!("{lock_note}; T0: next in the queue after the running game (it never stops one{}; logged for the Overseer)", if exclusive { ", and a comparison run still waits for the user to be away" } else { "" })) } else { lock_note };
     Ok(json!({ "job": id, "state": "queued", "lock": lock_note, "gc": reply_gc,
         "limit": match world_cap {
             Some(c) => format!("CAP: {c} s in the world (killed {QUIT_GRACE} s later if still there), {timeout} s in all, then \"{OVERTIME}\"; split longer work into several runs"),
@@ -2717,7 +2905,7 @@ fn launch(args: &Value, jobs: &Shared) -> Result<Value, String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_game(jobs: Shared, id: u32, dir: PathBuf, lock: String, eta: u64, timeout: u64, world_cap: Option<u64>, render: bool, perf: bool, exclusive: bool, measured: bool, stop_if_playing: bool, java: String, cmd: Vec<String>,
+fn run_game(jobs: Shared, id: u32, dir: PathBuf, lock: String, t0: Option<String>, eta: u64, timeout: u64, world_cap: Option<u64>, render: bool, perf: bool, exclusive: bool, measured: bool, stop_if_playing: bool, java: String, cmd: Vec<String>,
     mut swap: ModSwap, new_world: bool, mut hooks: Vec<Hook>, gc_used: Option<String>, set: Vec<(String, String)>, pc_overrides: bool,
     build_world: Option<(Value, u64)>, fps_run: bool) {
     // Every test window says it's a test in the taskbar (user, 11-19: a bare "Minecraft" looked like their own game).
@@ -2726,12 +2914,17 @@ fn run_game(jobs: Shared, id: u32, dir: PathBuf, lock: String, eta: u64, timeout
     let copy = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let eta_s = eta.to_string();
     hold_for_update(&jobs, id);
+    // Held here (no lock taken) while the stop button is on; pressed during the lock wait, benchlock gives up and the
+    // job comes back here instead of failing.
+    let (got, last_line) = 'stop: loop {
+    if !hold_for_stop(&jobs, id) { finish(&jobs, id, "killed", "killed while held by the stop button".into()); return; }
     let mut acquire = vec!["acquire", &lock, "--pid", &me, "--wait", "--eta", &eta_s];
     if !exclusive { acquire.extend(["--shared", "--copy", &copy]); }
     if measured { acquire.push("--measured"); }
+    if let Some(r) = &t0 { acquire.extend(["--t0", r.as_str()]); }
     let child = bench(&acquire).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
     let Ok(mut child) = child else {
-        update(&jobs, id, |j| { j.state = "failed".into(); j.detail = "couldn't run benchlock.py".into(); j.ended = Some(now()); });
+        update(&jobs, id, |j| { j.state = "failed".into(); j.detail = if cfg!(feature = "public") { "couldn't run the bench helper" } else { "couldn't run benchlock.py" }.into(); j.ended = Some(now()); });
         return;
     };
     update(&jobs, id, |j| j.helper_pid = Some(child.id()));
@@ -2766,6 +2959,12 @@ fn run_game(jobs: Shared, id: u32, dir: PathBuf, lock: String, eta: u64, timeout
     };
     update(&jobs, id, |j| if j.detail.starts_with("queued #") || j.detail.starts_with("waiting for the bench lock") || j.detail.starts_with("waiting: the user is playing") || j.detail.starts_with("waiting for a test slot") { j.detail.clear() });
     update(&jobs, id, |j| j.helper_pid = None);
+    if !got && !is_killed(&jobs, id) && obelisk_core::mcstop::stopped(&obelisk_core::mcstop::path()) {
+        drop_tickets(&lock);
+        continue 'stop;
+    }
+    break (got, last_line);
+    };
     let _in_bench = got.then(InBench::take);
     if !got {
         // The ticket names Obelisk's own pid, which stays alive, so benchlock.py never reaps it: a killed or failed
@@ -2775,6 +2974,14 @@ fn run_game(jobs: Shared, id: u32, dir: PathBuf, lock: String, eta: u64, timeout
         finish(&jobs, id, "failed", if why.is_empty() { "didn't get the bench lock".into() } else { format!("didn't get the bench lock: {why}") });
         return;
     }
+    // Test games never run from the user's own Java path: Windows remembers mixer volume per program path, so a muted
+    // test could leave the user's next game muted (Overseer, 12-05). The bench's own copy of that Java instead, made
+    // only while this run holds the bench lock, so two runs never build or tidy the copies at once (r9 #18).
+    // `_java_pin` holds the mirror until this run ends, so another run never moves it before or while Java runs (r10 #2).
+    let (java, _java_pin) = match crate::benchjava::mirror(&java, &[tb().root.as_path(), new_copy_root()]) {
+        Ok(j) => j,
+        Err(e) => { finish(&jobs, id, "failed", e); return }
+    };
     let saves_before = if new_world { save_names(&dir) } else { Default::default() };
     let fps_run = perf || fps_run;
     // Only real measurements stop when the user starts playing; the caller already worked that out (`measured` covers
@@ -2822,6 +3029,17 @@ fn run_game(jobs: Shared, id: u32, dir: PathBuf, lock: String, eta: u64, timeout
         *caps.lock().expect("caps") = Some(if fps_run { uncap(&opts) } else {
             set_for_run(&opts, &[("enableVsync".into(), "false".into()), ("maxFps".into(), TEST_FPS.into())])
         });
+        // Read back what the game starts with (Overseer 12-05: "mute, sure of it"): options.txt, and Configured Defaults'
+        // copy that is put back over it at start. Anything but 0 and the game isn't started.
+        let master = get_option(&opts, "soundCategory_master").unwrap_or_else(|| "missing".into());
+        let cd = dir.join("configureddefaults").join("options.txt");
+        let cd_master = if cd.is_file() { get_option(&cd, "soundCategory_master") } else { None };
+        let zero = |s: &str| s.trim().parse::<f64>().is_ok_and(|v| v == 0.0);
+        if !zero(&master) || cd_master.as_deref().is_some_and(|m| !zero(m)) {
+            crate::errlog::record("bench audio", &format!("{}: master volume {master} (Configured Defaults {}) after muting", dir.display(), cd_master.as_deref().unwrap_or("-")));
+            return Err(format!("not started: the test game would play sound (master volume {master} in options.txt{}); it couldn't be set to 0",
+                cd_master.as_deref().filter(|m| !zero(m)).map(|m| format!(", {m} in Configured Defaults")).unwrap_or_default()));
+        }
         if !set.is_empty() { *run_set.lock().expect("run options") = Some(set_for_run(&dir.join("options.txt"), &set)); }
         // Run logs live beside the copies, never inside one: a copy's folder must match the pack it came from.
         let runs = tb().root.join("obelisk-runs").join(dir.file_name().unwrap_or_default());
@@ -2832,6 +3050,8 @@ fn run_game(jobs: Shared, id: u32, dir: PathBuf, lock: String, eta: u64, timeout
         let _ = std::fs::write(runs.join(format!("{id}.cmd.txt")), format!("{java}\n{}\n# options for this run: {used}\n", cmd.join("\n")));
         let started = SystemTime::now();
         let click_ms = prism::timeline::now_ms();
+        // Last check right before Java: the button may have been pressed since the lock was taken.
+        if !hold_for_stop(&jobs, id) { return Err("killed while held by the stop button".into()); }
         let mut game = Command::new(&java);
         game.args(&cmd).current_dir(&dir).stdout(out.try_clone().map_err(|e| e.to_string())?).stderr(out);
         // Below-normal from the first instruction, so the load spike never beats the user's mouse (KB #137).
@@ -2845,10 +3065,13 @@ fn run_game(jobs: Shared, id: u32, dir: PathBuf, lock: String, eta: u64, timeout
         let pid_guard = PidGuard(pid);
         // Silent however the game started: every audio session of the game and its helper processes is muted as soon
         // as it shows up, and kept muted; unmuted when the run ends (Windows remembers a mute per app).
-        std::thread::spawn(move || crate::gamemute::keep_muted(pid, || TEST_PIDS.lock().is_ok_and(|t| t.contains(&pid))));
+        let bench = crate::gamemute::bench_java(&java);
+        std::thread::spawn(move || crate::gamemute::keep_muted(pid, bench, || TEST_PIDS.lock().is_ok_and(|t| t.contains(&pid))));
         let mut retakes = HashMap::new();
-        update(&jobs, id, |j| { j.state = "running".into(); j.pid = Some(pid); j.java = Some(java.clone()); });
+        let mut audio = format!("game master={master}, mixer: no audio session yet (the game hasn't opened its sound)");
+        update(&jobs, id, |j| { j.state = "running".into(); j.pid = Some(pid); j.java = Some(java.clone()); j.audio = audio.clone(); });
         let t0 = Instant::now();
+        let mut mixer_stall: Option<Instant> = None;
         let mut parked = std::collections::HashSet::new();
         let mut prev_fg = foreground_window();
         let mut titled: Option<Instant> = None; // when a game window last had the TEST title
@@ -2900,6 +3123,31 @@ fn run_game(jobs: Shared, id: u32, dir: PathBuf, lock: String, eta: u64, timeout
             let since = (prism::timeline::now_ms() - click_ms) as f64 / 1000.0;
             let mut kill_now = None;
             if let Err(e) = keep_title(pid, &title, &mut titled, window_ms) { kill_now = Some(e) }
+            // The Windows mixer, read back on every muting pass and shown in the job. A mute read back as off ends the run;
+            // a check that stalls is warned and retried by rescue passes, and ends the run only when nothing has confirmed
+            // the mute for 60 s (Overseer 12-05: nine runs were killed 15 s into a stuck check while their game was muted).
+            let v = crate::gamemute::verdict(pid, t0.elapsed());
+            let rb = crate::gamemute::readback(pid);
+            let a = match (&v.stalled, &rb) {
+                (Some(w), _) => {
+                    if mixer_stall.is_none() {
+                        crate::errlog::record("bench audio", &format!("job {id}: {w} ({})", v.detail));
+                        mixer_stall = Some(Instant::now());
+                    }
+                    Some(format!("game master={master}, {w}"))
+                }
+                (None, rb) => {
+                    if let Some(at) = mixer_stall.take() {
+                        crate::errlog::record("bench audio", &format!("job {id}: the mixer check came back after {} s", at.elapsed().as_secs()));
+                    }
+                    rb.as_ref().map(|rb| format!("game master={master}, {}", rb.line()))
+                }
+            };
+            if let Some(a) = a.filter(|a| *a != audio) { audio = a.clone(); update(&jobs, id, |j| j.audio = a); }
+            if let Some(k) = v.kill {
+                crate::errlog::record("bench audio", &format!("job {id}: {k}; run killed ({})", v.detail));
+                kill_now = Some(format!("killed: {k}"));
+            }
             for h in hooks.iter_mut().filter(|h| !h.fired) {
                 let Some(at) = watch.events.iter().find(|e| e["event"] == h.event.as_str()).and_then(|e| e["t"].as_f64()) else { continue };
                 if since < at + h.after { continue; }
@@ -3157,6 +3405,372 @@ const SLOW_SECS: u64 = 180;
 /// responding) and the run is killed as hung, its state kept for diagnosis (user, 2026-10-30: 90 s, every test).
 const HUNG_SECS: u64 = 90;
 
+/// One thread of a jcmd Thread.print sample: native id, name, CPU ms, elapsed s, whether it was ready to run
+/// (the OS says runnable, Java says RUNNABLE, the top frame is Java code) and its whole block (frames, locks).
+struct Th<'a> { id: &'a str, name: &'a str, cpu: f64, el: f64, ready: bool, body: &'a str }
+
+fn sample_threads(sample: &str) -> Vec<Th<'_>> {
+    sample.split("\n\"").filter_map(|b| {
+        let b = b.strip_prefix('"').unwrap_or(b);
+        let head = b.lines().next()?;
+        // The name ends at the quote before " #12" (Java threads) or " os_prio" (JVM threads); names may hold quotes.
+        let end = head.find("\" #").or_else(|| head.find("\" os_prio")).or_else(|| head.find("\" "))?;
+        let name = &head[..end];
+        let num = |k: &str, unit: &str| head.split_whitespace()
+            .find_map(|w| w.strip_prefix(k)?.strip_suffix(unit)?.parse::<f64>().ok()).filter(|v| v.is_finite());
+        let (cpu, el) = (num("cpu=", "ms")?, num("elapsed=", "s")?);
+        let after = head.split_once(" nid=")?.1;
+        let (id, state) = after.split_once(' ').unwrap_or((after, ""));
+        let top = frames(b).next();
+        let ready = state.trim_start().starts_with("runnable") && b.contains("java.lang.Thread.State: RUNNABLE")
+            && top.is_some_and(|f| !f.contains("Native Method"));
+        Some(Th { id, name, cpu, el, ready, body: b })
+    }).collect()
+}
+
+fn frames(body: &str) -> impl Iterator<Item = &str> { body.lines().map(str::trim).filter_map(|l| l.strip_prefix("at ")) }
+
+/// Native calls, parking, sleeping and waiting: how a thread waits, not what it was doing.
+const PLUMBING: [&str; 6] = ["org.lwjgl.", "jdk.internal.misc.Unsafe.", "java.util.concurrent.locks.", "java.lang.Object.wait",
+    "java.lang.Thread.sleep", "java.lang.Thread.onSpinWait"];
+
+/// A thread's own frames: plumbing and JDK library code (collections, futures, strings) left out, so a mod looping
+/// in HashMap.get is named by the mod's frame.
+fn real_frames<'a>(t: &Th<'a>) -> Vec<&'a str> {
+    const JDK: [&str; 4] = ["java.", "jdk.", "sun.", "com.sun."];
+    frames(t.body).filter(|f| !PLUMBING.iter().chain(JDK.iter()).any(|p| f.starts_with(p))).collect()
+}
+
+/// Where a thread was: its first own frame, else its first frame past the plumbing, else native code.
+fn doing(t: &Th) -> String {
+    real_frames(t).first().copied().or_else(|| frames(t.body).find(|f| !PLUMBING.iter().any(|p| f.starts_with(p))))
+        .map_or("native code".to_string(), str::to_string)
+}
+
+/// The used and max Java heap in MB, from jcmd GC.heap_info. ZGC: "ZHeap used 3072M, capacity 3072M, max capacity
+/// 3072M". G1 (JDK 21+): "garbage-first heap total reserved 2097152K, committed 1966080K, used 667265K [0x80000000,
+/// 0x100000000)"; older G1 (JDK 17): "garbage-first heap total 5345280K, used 4271711K [0x680000000, 0x800000000)",
+/// where total is only what is committed, so the max is the reserved address range. Other collectors: None.
+fn heap_fill(h: &str) -> Option<(f64, f64)> {
+    let mb = |w: &str| { let w = w.trim_end_matches(','); w.strip_suffix('M').and_then(|n| n.parse::<f64>().ok())
+        .or_else(|| w.strip_suffix('K').and_then(|n| n.parse::<f64>().ok()).map(|k| k / 1024.0)) };
+    let after = |l: &str, k: &str| l.split_once(k).and_then(|(_, r)| mb(r.split_whitespace().next()?));
+    let range = |l: &str| {
+        let (a, b) = l.split_once('[')?.1.split_once(']').or_else(|| l.split_once('[')?.1.split_once(')'))?.0.split_once(',')?;
+        let hex = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+        Some(hex(b.split(',').next()?)?.checked_sub(hex(a)?)? as f64 / 1048576.0)
+    };
+    h.lines().find_map(|l| {
+        if l.contains("ZHeap") { Some((after(l, "used ")?, after(l, "max capacity ")?)) }
+        else if l.contains("garbage-first heap") { Some((after(l, "used ")?, after(l, "total reserved ").or_else(|| range(l))?)) }
+        else { None }
+    }).filter(|(used, max)| *max > 0.0 && used.is_finite())
+}
+
+/// The lock a thread is blocked on, if any: a monitor ("- waiting to lock <0x..>", or "- waiting to re-lock in wait()
+/// <0x..>" when woken from a wait: hang review r5 #14) or a java.util.concurrent lock it parks for (r5 #12).
+fn waits_on<'a>(t: &Th<'a>) -> Option<&'a str> {
+    t.body.lines().find_map(|l| { let l = l.trim();
+        l.strip_prefix("- waiting to lock <").or_else(|| l.strip_prefix("- waiting to re-lock in wait() <"))
+            .or_else(|| l.strip_prefix("- parking to wait for  <")).or_else(|| l.strip_prefix("- parking to wait for <"))?
+            .split('>').next() })
+}
+
+/// The thread of a sample holding a lock: a monitor ("- locked <0x..>") or, with Thread.print -l, a
+/// java.util.concurrent lock under "Locked ownable synchronizers:" ("- <0x..>"). A thread in Object.wait() on the
+/// monitor still shows "- locked" on its caller frame, though the wait let go of it: that one is not the holder (r5 #1).
+fn holder_of<'s, 'a>(s: &'s [Th<'a>], addr: &str) -> Option<&'s Th<'a>> {
+    let is = |l: &str, k: &str| l == k || l.strip_prefix(k).is_some_and(|r| r.starts_with(' '));
+    let (locked, owns) = (format!("- locked <{addr}>"), format!("- <{addr}>"));
+    let (waits, relock) = (format!("- waiting on <{addr}>"), format!("- waiting to re-lock in wait() <{addr}>"));
+    s.iter().find(|t| t.body.lines().map(str::trim).any(|l| is(l, &locked) || is(l, &owns))
+        && !t.body.lines().map(str::trim).any(|l| is(l, &waits) || is(l, &relock)))
+}
+
+/// Who holds what a thread waits on, and on through holders that wait in turn (r5 #11), to six steps.
+fn lock_chain<'s, 'a>(s: &'s [Th<'a>], t: &Th<'a>) -> Vec<&'s Th<'a>> {
+    let mut out: Vec<&'s Th<'a>> = Vec::new();
+    let mut cur = waits_on(t);
+    while let Some(h) = cur.and_then(|a| holder_of(s, a)) {
+        if h.id == t.id || out.iter().any(|o| o.id == h.id) || out.len() >= 6 { break }
+        out.push(h);
+        cur = waits_on(h);
+    }
+    out
+}
+
+/// The mod behind a mixin handler frame ("...SoundEngine.handler$zbc000$examplemod$onPlay(...)"), if it is one.
+fn mixin_of(f: &str) -> Option<&str> {
+    let m = f.split('(').next()?.rsplit('.').next()?;
+    let mut p = m.split('$');
+    let (_, id, modid) = (p.next()?, p.next()?, p.next()?);
+    let b = id.as_bytes();
+    (b.len() == 6 && b[..3].iter().all(u8::is_ascii_lowercase) && b[3..].iter().all(u8::is_ascii_digit) && !modid.is_empty()).then_some(modid)
+}
+
+/// The threads jcmd lists in its "Found one Java-level deadlock:" sections (lines `"name":` before the stacks).
+fn deadlocked(text: &str) -> Vec<&str> {
+    let mut on = false;
+    let mut out = Vec::new();
+    for l in text.lines() {
+        if l.starts_with("Found ") && l.contains("Java-level deadlock") { on = true; continue }
+        if l.starts_with("Java stack information for the threads listed above") { on = false; continue }
+        if on { if let Some(n) = l.strip_prefix('"').and_then(|r| r.strip_suffix("\":")) { if !out.contains(&n) { out.push(n) } } }
+    }
+    out
+}
+
+/// What a hung game was doing, from its thread samples (jcmd Thread.print, joined by "==== next sample ===="), first
+/// match wins: a Java-level deadlock the main thread is in; the sound system holding the main thread up (it waits on a
+/// lock a stuck sound-device check holds, or sits inside OpenAL or the sound engine's own code in every sample); the
+/// main thread blocked on a lock another thread holds in every sample; a full Java heap (the heap file nearly full and
+/// the garbage collector using most of the game's CPU); a mod's window waiting for someone to close it; starvation
+/// (game work ready to run in every sample yet getting almost no CPU while the whole game got under half a core and
+/// the main thread was not busy: the PC busy, as test games run at below-normal priority, or short of memory, told
+/// apart by the free RAM at the kill); what the main thread (or the thread owning the window) was doing, in a world,
+/// or while loading when it stayed at one place. Side facts that are not the cause (a sound-device check stuck in
+/// Windows audio that holds the main thread up nowhere, job 6378; other threads deadlocked) are noted so nobody
+/// chases them. Hostile review: four rounds (0.2.226).
+fn hang_cause(text: &str, free_gb: Option<f64>, in_world: bool, heapinfo: Option<&str>) -> Option<String> {
+    let samples: Vec<Vec<Th>> = text.split("==== next sample ====").map(sample_threads).collect();
+    let (first, last) = (&samples[0], &samples[samples.len() - 1]);
+    // The game's main thread: "Render thread" in a client ("Client thread" before 1.13); "main" only where there is neither.
+    let main_name = ["Render thread", "Client thread"].into_iter().find(|n| first.iter().any(|t| t.name == *n)).unwrap_or("main");
+    let mn = if main_name == "main" { "main thread" } else { main_name };
+    let checking = |t: &Th| t.body.contains("ALC10.nalcGetString");
+    let multi = samples.len() > 1;
+    let every = if multi { "in every sample" } else { "in the only sample" };
+
+    // The window between the first and last sample: threads paired by native id and time going forward (Windows
+    // reuses ids of threads that ended). Same-name pairs set the window; a renamed thread pairs when its elapsed
+    // time moved by the same window. A cut-off last sample (under half the threads) measures nothing.
+    let same: Vec<(&Th, &Th)> = if multi {
+        first.iter().filter_map(|a| Some((a, last.iter().find(|b| b.id == a.id && b.name == a.name && b.el >= a.el)?))).collect()
+    } else { Vec::new() };
+    let wall_ms = same.iter().map(|(a, b)| (b.el - a.el) * 1000.0).fold(0.0, f64::max);
+    let measured = wall_ms >= 1000.0 && last.len() * 2 >= first.len();
+    let pairs: Vec<(&Th, &Th)> = if multi { first.iter().filter_map(|a| Some((a, last.iter().find(|b| b.id == a.id
+        && (b.name == a.name && b.el >= a.el || ((b.el - a.el) * 1000.0 - wall_ms).abs() <= wall_ms * 0.1 + 100.0))?))).collect() } else { Vec::new() };
+    // One thread runs on one core at most: a reading over that is clock noise.
+    let share = |a: &Th, b: &Th| if measured { ((b.cpu - a.cpu).max(0.0) / wall_ms).min(1.0) } else { 0.0 };
+    // A thread present (same id and name) in every sample.
+    let tracked = |a: &Th| samples.iter().all(|s| s.iter().any(|t| t.id == a.id && t.name == a.name));
+    let gc = |n: &str| ["GC Thread", "ZWorker", "ZDriver", "ZDirector", "G1 ", "Shenandoah"].iter().any(|k| n.starts_with(k));
+    // Threads born inside the window count with all their CPU (busy short-lived workers are game work too).
+    let born: f64 = if measured { last.iter().filter(|b| !pairs.iter().any(|(_, p)| p.id == b.id) && b.el * 1000.0 <= wall_ms * 1.1)
+        .map(|b| (b.cpu / wall_ms).min(1.0)).sum() } else { 0.0 };
+    let game: f64 = pairs.iter().map(|(a, b)| share(a, b)).sum::<f64>() + born;
+    let gc_cpu: f64 = pairs.iter().filter(|(a, _)| gc(a.name)).map(|(a, b)| share(a, b)).sum();
+    // The busiest game thread: Java code on it, not a collector or a JVM service thread (the JIT compiler, JFR...),
+    // matched by the JVM's own names, so a mod thread called "Chunk Service Thread" still counts.
+    let jvm = |n: &str| ["C1 CompilerThread", "C2 CompilerThread", "JVMCI", "JFR ", "VM ", "Sweeper thread"].iter().any(|k| n.starts_with(k))
+        || ["Attach Listener", "Finalizer", "Reference Handler", "Signal Dispatcher", "Service Thread", "Monitor Deflation Thread",
+            "Common-Cleaner", "Notification Thread"].contains(&n);
+    let busiest = pairs.iter().filter(|(a, b)| !gc(a.name) && !jvm(a.name) && frames(b.body).next().is_some())
+        .map(|(a, b)| (share(a, b), *b)).max_by(|x, y| x.0.total_cmp(&y.0)).filter(|w| w.0 >= 0.5);
+    let main_first = first.iter().find(|t| t.name == main_name);
+    let main_at = |s: &[Th]| main_first.and_then(|m| s.iter().find(|t| t.id == m.id && t.name == main_name)).is_some();
+    let mut notes: Vec<String> = Vec::new();
+
+    // A deadlock: the cause when the main thread is in it (or jcmd named nobody); otherwise a side fact.
+    let dl = deadlocked(text);
+    let has_dl = text.lines().any(|l| l.starts_with("Found ") && l.contains("Java-level deadlock"));
+    // With Ixeris its event thread owns the window, so its deadlock freezes the window too (r5 #6).
+    let deadlock = if has_dl && (dl.is_empty() || dl.iter().any(|n| *n == main_name || *n == "Ixeris Event Polling Thread")) {
+        Some(if dl.is_empty() { "a Java-level deadlock (the threads file names the threads and locks)".to_string() }
+             else { format!("a Java-level deadlock between {} (the threads file names the locks)", dl.join(", ")) })
+    } else { None };
+
+    // The sound system: the main thread waiting to lock what a stuck sound-device check holds (in the last sample and
+    // every one before it back to where it began); or the main thread inside OpenAL (its native frames at the top), or
+    // in the sound engine's own code (its first own frame there), in every sample. Waits on a mod's future or lock
+    // reached from the sound engine name the mod frame, not the sound system.
+    let check_waiter = |s: &[Th]| -> Vec<String> { s.iter().filter(|t| waits_on(t).and_then(|a| holder_of(s, a)).is_some_and(|h| checking(h)))
+        .map(|t| t.name.to_string()).collect() };
+    let main_waits_check = |s: &[Th]| check_waiter(s).iter().any(|n| n == main_name);
+    let trailing = samples.iter().rev().take_while(|s| main_waits_check(s)).count();
+    let in_openal = |t: &Th| frames(t.body).take_while(|f| f.starts_with("org.lwjgl.")).any(|f| f.starts_with("org.lwjgl.openal."));
+    // A mod's mixin handler compiled into the sound engine is the mod's code, not the engine's (r5 #15).
+    let in_engine = |t: &Th| real_frames(t).first().is_some_and(|f| mixin_of(f).is_none()
+        && ["com.mojang.blaze3d.audio.", "net.minecraft.client.sounds."].iter().any(|k| f.starts_with(k)));
+    let main_in = |f: &dyn Fn(&Th) -> bool| first.iter().find(|t| t.name == main_name
+        && samples.iter().all(|s| s.iter().any(|u| u.id == t.id && u.name == main_name && f(u))));
+    let main_busy = |m: &Th| pairs.iter().find(|(a, _)| a.id == m.id).map(|(a, b)| (share(a, b), *b)).filter(|w| w.0 >= 0.5);
+    let now = |m: &Th| doing(last.iter().find(|t| t.id == m.id).unwrap_or(m));
+    let vanilla = |f: &str| ["com.mojang.", "net.minecraft."].iter().any(|k| f.starts_with(k));
+    // Who called into OpenAL: the first own frame (a mod's, or the game's own sound code), else the OpenAL call itself.
+    let al_from = |t: &Th| match real_frames(t).first() {
+        Some(f) if vanilla(f) => format!("called from {f} (the game's own sound code: too many sounds at once, or a sound mod hooked in)"),
+        Some(f) => format!("called from {f} (a sound mod)"),
+        None => frames(t.body).find(|f| f.starts_with("org.lwjgl.openal.")).map_or("in native code".to_string(), |f| format!("at {f}")),
+    };
+    // Held up by the check in every sample, or the last two or more: one trailing sample of three is a wait that
+    // began as the samples ended, not the hang (r5 #5).
+    let sound_trail = (trailing > 0 && (trailing == samples.len() || trailing >= 2)).then(|| {
+        let when = if trailing == samples.len() { every.to_string() } else { format!("in the last {trailing} of {} samples", samples.len()) };
+        format!("the sound system: the {mn} waited on a lock held by a sound-device check (OpenAL) stuck in Windows audio {when}")
+    });
+    let sound = if let Some(m) = main_in(&in_openal) {
+        Some(match main_busy(m) {
+            Some((s, b)) => format!("the sound system: the game's {mn} was busy in OpenAL calls ({:.0}% of a core) {every}, {}", s * 100.0, al_from(b)),
+            None => format!("the sound system: the game's {mn} waited inside OpenAL {every} (held up by Windows audio \
+                             or the audio driver), {}", al_from(last.iter().find(|t| t.id == m.id).unwrap_or(m))),
+        })
+    } else if let Some(m) = main_in(&in_engine) {
+        Some(match main_busy(m) {
+            Some((s, b)) => format!("the sound system: the game's {mn} was busy in the sound engine ({:.0}% of a core) at {} {every}",
+                                     s * 100.0, doing(b)),
+            None => format!("the sound system: the game's {mn} waited in the sound engine {every}, at {}, on another thread \
+                             (the threads file shows which)", now(m)),
+        })
+    } else { None };
+    // The stuck sound-device check as a side fact: who waited on it, or nobody (the bystander of job 6378).
+    if sound_trail.is_none() && sound.is_none() {
+        let others: Vec<String> = samples.iter().flat_map(|s| check_waiter(s)).filter(|n| n != main_name)
+            .fold(Vec::new(), |mut v, n| { if !v.contains(&n) { v.push(n) } v });
+        let stuck = first.iter().any(|a| checking(a) && samples.iter().all(|s| s.iter().any(|t| t.id == a.id && t.name == a.name && checking(t))));
+        let main_waited = samples.iter().filter(|s| main_waits_check(s)).count();
+        // Who waited on it, said without contradiction (r5 #16).
+        let mut who: Vec<String> = Vec::new();
+        if !others.is_empty() { who.push(format!("{} waited on it", others.join(" and "))) }
+        if main_waited > 0 {
+            who.push(if trailing > 0 { format!("the {mn} waited on it only in the last of {} samples", samples.len()) }
+                     else { format!("the {mn} waited on it in {main_waited} of {} samples, but not in the last", samples.len()) });
+        }
+        if !who.is_empty() {
+            notes.push(format!("a sound-device check (OpenAL) was stuck in Windows audio and {}{}", who.join("; "),
+                if main_waited == 0 { format!(", but the {mn} was not held up by it") } else { String::new() }));
+        } else if stuck {
+            notes.push("a sound-device check (OpenAL) was waiting on Windows audio, but no game thread waited on it".into());
+        }
+    }
+
+    // A full heap: the heap file nearly full and the collector eating the game's CPU (G1 marks hard during loads with
+    // room to spare: the boundless-deriv and sl-lean dumps, 32% and 56% used). A busy game thread is named: what fills it.
+    let heap = heapinfo.and_then(heap_fill).filter(|(used, max)| used / max >= 0.9 && measured && gc_cpu >= 1.0 && gc_cpu >= game / 2.0)
+        .map(|(used, max)| format!("the Java heap was full ({used:.0} of {max:.0} MB used): the garbage collector used {:.0}% of a core \
+            (the whole game {:.0}%){}; give the copy more memory or find what fills it (the heap file)", gc_cpu * 100.0, game * 100.0,
+            busiest.map_or(" while the game waited".to_string(), |(s, b)| format!(" while {} ran {:.0}% of a core at {}", b.name, s * 100.0, doing(b)))));
+
+    // A mod's window waiting for a person to close it (Essential's update prompt: gate-test-dummy, obv-td dumps).
+    // Only a modal wait counts: waitForClose, a Swing option pane, or an update prompt with the thread waiting at the
+    // top (an in-game update screen reading the network or looping is named by the other rules: r5 #9).
+    let modal = |t: &Th<'_>| -> Option<String> {
+        let waiting = frames(t.body).next().is_some_and(|f| ["java.lang.Object.wait", "jdk.internal.misc.Unsafe.park", "java.lang.Thread.sleep"]
+            .iter().any(|p| f.starts_with(p)));
+        frames(t.body).find(|f| f.contains(".waitForClose(") || f.starts_with("javax.swing.JOptionPane.") || (waiting && f.contains("UpdatePrompt")))
+            .map(str::to_string)
+    };
+    let dialog = main_first.filter(|m| samples.iter().all(|s| s.iter().any(|t| t.id == m.id && t.name == main_name && modal(t).is_some())))
+        .and_then(|m| modal(last.iter().find(|t| t.id == m.id).unwrap_or(m)))
+        .map(|f| format!("a mod's window was waiting for someone to close it ({f}), {every}; turn that prompt off in the copy's config"));
+
+    // The main thread over the window, when it pairs.
+    let main_pair = pairs.iter().find(|(a, _)| a.name == main_name && tracked(a));
+    let main_share = main_pair.map_or(0.0, |(a, b)| share(a, b));
+    let starved = (measured && game < 0.5 && main_share < 0.3).then(|| pairs.iter()
+        .filter(|(a, _)| tracked(a) && samples.iter().all(|s| s.iter().any(|t| t.id == a.id && t.name == a.name && t.ready)))
+        .map(|(a, b)| (share(a, b), a.name)).min_by(|x, y| x.0.total_cmp(&y.0))).flatten()
+        .filter(|w| w.0 < 0.10).map(|(s, n)| {
+            let why = match free_gb {
+                Some(g) if g < 2.0 => format!("the PC was short of memory (free RAM {g:.1} GB at the kill), so Windows was paging the game"),
+                Some(g) => format!("free RAM was {g:.1} GB at the kill, so most likely other programs had the CPU (test games run at below-normal priority)"),
+                None => "the PC was busy or short of memory".to_string(),
+            };
+            format!("starved, not a mod hang: {n} had work ready but ran {:.1}% of the time over {:.0} s and the whole game got \
+                     {:.0}% of one core; {why}; rerun it when the PC is less busy", s * 100.0, wall_ms / 1000.0, game * 100.0)
+        });
+
+    // The main thread blocked on one lock in every sample (the same lock, and the main thread not moving: r5 #3),
+    // held by another thread: follow the holders to the one that was working (r5 #11), and name it. A holder that
+    // changed between samples is said so (r5 #13); one in a deadlock is the deadlock holding the main thread up (r5 #7).
+    let main_lock = |s: &[Th]| -> Option<String> { s.iter().find(|t| t.name == main_name).and_then(waits_on).map(String::from) };
+    let lock0 = main_lock(first);
+    let chains: Option<Vec<Vec<&Th>>> = (multi && main_share < 0.3 && lock0.is_some() && samples.iter().all(|s| main_at(s) && main_lock(s) == lock0))
+        .then(|| samples.iter().map(|s| s.iter().find(|t| t.name == main_name).map_or_else(Vec::new, |m| lock_chain(s, m))).collect::<Vec<_>>())
+        .filter(|cs| cs.iter().all(|c| !c.is_empty()));
+    let mut behind = false;
+    let mut blocked_first = None;
+    let mut blocked_late = None;
+    if let Some(cs) = &chains {
+        let lc = &cs[cs.len() - 1];
+        let end = lc[lc.len() - 1];
+        let mut firsts: Vec<&str> = Vec::new();
+        for c in cs { if !firsts.contains(&c[0].name) { firsts.push(c[0].name) } }
+        let mut say = if firsts.len() > 1 { format!("held in turn by {} (last by {})", firsts.join(", "), lc[0].name) }
+                      else { format!("held by {}", lc[0].name) };
+        for (i, t) in lc.iter().enumerate() {
+            if dl.contains(&t.name) {
+                behind = true;
+                say += &format!(", which was in a Java-level deadlock between {} (the threads file names the locks)", dl.join(", "));
+                break;
+            }
+            match lc.get(i + 1) {
+                Some(n) => say += &format!(", which waited on a lock held by {}", n.name),
+                None => say += &format!(", which was at {}", doing(t)),
+            }
+        }
+        let b = format!("the {mn} waited {every} for a lock {say}");
+        // A holder that was itself starved (r5 #2) or stalled by a full heap (r5 #8: not working, not in native I/O)
+        // is not the cause: those verdicts win. A holder in the sound system is said by the sound rules first (r5 #4).
+        let end_share = pairs.iter().find(|(a, _)| a.id == end.id && a.name == end.name).map_or(0.0, |(a, b)| share(a, b));
+        let end_native = frames(end.body).next().is_some_and(|f| f.contains("Native Method"));
+        let end_sound = checking(end) || in_openal(end) || in_engine(end);
+        let held_back = (starved.is_some() && end_share < 0.1) || (heap.is_some() && !end_native && end_share < 0.5);
+        if behind || !held_back {
+            if end_sound && !behind { blocked_late = Some(b) } else { blocked_first = Some(b) }
+        }
+    }
+    if has_dl && deadlock.is_none() && !behind {
+        notes.insert(0, format!("{} were deadlocked, but not the {mn}", dl.join(" and ")));
+    }
+    // In a world the window stopped answering: what the thread owning the window was doing (Ixeris moves the window
+    // to its own event thread, which waits on the main thread, so then the main thread is what to look at). Idling in
+    // the frame limiter (its first own frame there: under half a core, or Ixeris's busy-wait, which spins by design)
+    // still pumps the window, so then the cause is elsewhere and is not claimed. While loading, the main thread is
+    // named only when it stayed at one place.
+    let busy_wait = |t: &Th| real_frames(t).first().is_some_and(|f| f.starts_with("com.mojang.blaze3d.systems.RenderSystem.") && f.contains("busyWait"));
+    let limiter = |t: &Th| busy_wait(t) || real_frames(t).first().is_some_and(|f| f.starts_with("com.mojang.blaze3d.systems.RenderSystem.limitDisplayFPS"));
+    // One thread over the window: (idle in the limiter, stayed at one place, the sentence).
+    let describe = |a: &Th, b: &Th, who: &str| -> (bool, bool, String) {
+        let seen: Vec<&Th> = samples.iter().filter_map(|s| s.iter().find(|t| t.id == a.id)).collect();
+        let cpu = share(a, b) * 100.0;
+        if seen.iter().all(|t| limiter(t)) {
+            if cpu < 50.0 || seen.iter().all(|t| busy_wait(t)) {
+                return (true, true, format!("{who} was idling in the frame limiter {every} ({cpu:.0}% of a core)"));
+            }
+            return (false, true, format!("{who} was in the frame limiter {every} but used {cpu:.0}% of a core there"));
+        }
+        let tops: Vec<Vec<&str>> = seen.iter().map(|t| real_frames(t).into_iter().take(5).map(|f| f.split('(').next().unwrap_or(f)).collect()).collect();
+        let stayed = tops.windows(2).all(|w| w[0] == w[1]);
+        let at = seen.iter().rev().find(|t| !limiter(t)).map_or_else(|| doing(b), |t| doing(t));
+        let at = match mixin_of(&at).map(str::to_string) { Some(m) => format!("{at} (a mixin of the mod {m})"), None => at };
+        (false, stayed, format!("{who} used {cpu:.0}% of a core and {} {at}", if stayed { "stayed at" } else { "moved, last at" }))
+    };
+    let ixeris = pairs.iter().find(|(a, _)| a.name == "Ixeris Event Polling Thread" && tracked(a));
+    let ix_waits = |a: &Th| samples.iter().all(|s| s.iter().any(|t| t.id == a.id
+        && real_frames(t).first().is_some_and(|f| f.starts_with("me.decce.ixeris.") && f.contains(".await("))));
+    let window_owner = match (ixeris, main_pair) {
+        (Some((a, _)), Some((m, mb))) if ix_waits(a) => Some((*m, *mb, format!("the {mn}"))),
+        (Some((a, b)), _) => Some((*a, *b, format!("the {} (it owns the window)", a.name))),
+        (None, Some((m, mb))) => Some((*m, *mb, format!("the {mn}"))),
+        (None, None) => None,
+    };
+    let render = measured.then_some(window_owner).flatten().and_then(|(a, b, who)| match describe(a, b, &who) {
+        (true, _, d) if in_world => Some(format!("not found; the window stopped answering, but {d}, so the cause is not in the thread samples")),
+        (false, _, d) if in_world => Some(format!("not found; {d}")),
+        (false, true, d) if !real_frames(a).is_empty() => Some(format!("not found; while loading, {d}")),
+        _ => None,
+    });
+    match deadlock.or(sound_trail).or(blocked_first).or(sound).or(blocked_late).or(heap).or(dialog).or(starved).or(render) {
+        Some(c) if notes.is_empty() => Some(c),
+        Some(c) => Some(format!("{c}; {}", notes.join("; "))),
+        None if notes.len() == 1 && notes[0].contains("no game thread waited") => Some(format!("not found in the thread samples; {}, so it is not the cause", notes[0])),
+        None if !notes.is_empty() => Some(format!("not found in the thread samples; {}", notes.join("; "))),
+        None => None,
+    }
+}
+
 impl Stall {
     /// How long since the run last showed progress (a log or output line, or a new stage).
     fn quiet_for(&self) -> Duration {
@@ -3212,11 +3826,15 @@ fn corpse(pid: u32, game: &mut std::process::Child, java: &str, runs: &Path, id:
         Ok(v) => v["file"].as_str().unwrap_or_default().replace('\\', "/"),
         Err(e) => format!("({k}: {e})"),
     }).collect();
+    let free = free_ram_gb(); // before the kill gives the game's memory back
     super::kill_tree(pid);
     let _ = game.wait();
+    let heapinfo = std::fs::read_to_string(&dumps[1]).ok();
+    let cause = std::fs::read_to_string(&dumps[0]).ok().and_then(|t| hang_cause(&t, free, how == "window not responding", heapinfo.as_deref()))
+        .map(|c| format!(". Cause: {c}")).unwrap_or_default();
     let log = runs.join(format!("{id}-hung-latest.log"));
     let kept = std::fs::copy(dir.join("logs").join("latest.log"), &log).is_ok();
-    format!("HUNG ({how} for {HUNG_SECS} s, at {t:.0} s): killed; screenshot {}; threads {}; heap {}; log {}; stdout {}; JFR {}",
+    format!("HUNG ({how} for {HUNG_SECS} s, at {t:.0} s): killed{cause}; screenshot {}; threads {}; heap {}; log {}; stdout {}; JFR {}",
         shot["path"].as_str().map(str::to_string).unwrap_or_else(|| format!("({})", shot["error"].as_str().unwrap_or("none"))),
         dumps[0], dumps[1], if kept { path(&log) } else { "(none)".into() }, path(&runs.join(format!("{id}.stdout"))), path(&dir.join("jfr")))
 }
@@ -3646,7 +4264,12 @@ fn foreground_window() -> isize {
 // ---------------------------------------------------------------- gate and copies
 
 fn gate(args: &Value, jobs: &Shared) -> Result<Value, String> {
+    // The gate queues through gate.py, which has no queue skip: refuse a priority instead of dropping it unseen (T0 review r3 #8).
+    if t0_reason(args)?.is_some() {
+        return Err("gate can't skip the queue: run the broken thing's check with game_test and priority \"t0\"".into());
+    }
     let owner = label(need(args, "owner")?, "owner")?;
+    queue_label_ok(&format!("{owner} - gate: load check of new build"))?;  // the label gate.py queues with
     let mut a: Vec<String> = vec![format!("{}/gate.py", tb().scripts), "run".into(), "--owner".into(), owner.clone()];
     a.extend(["--cycles".into(), num(args, "cycles", 2, 1, 2)?.to_string(), "--hold".into(), num(args, "hold", SMOKE_HOLD, 30, SMOKE_HOLD)?.to_string()]);
     if args.get("sync").and_then(|v| v.as_bool()).unwrap_or(true) {
@@ -3684,6 +4307,7 @@ fn gate(args: &Value, jobs: &Shared) -> Result<Value, String> {
     std::thread::spawn(move || {
         let r = (|| -> Result<String, String> {
             hold_for_update(&jobs, id);
+            if !hold_for_stop(&jobs, id) { return Err("killed while held by the stop button".into()); }
             let f = std::fs::File::create(&out).map_err(|e| e.to_string())?;
             let mut child = python().args(&a).current_dir(&tb().root).stdout(f.try_clone().map_err(|e| e.to_string())?).stderr(f)
                 .spawn().map_err(|e| e.to_string())?;
@@ -3783,6 +4407,214 @@ fn copy_pack(args: &Value, jobs: &Shared) -> Result<Value, String> {
 mod diag_tests {
     use super::*;
     #[test]
+    fn loader_names() {
+        let l: Vec<String> = ["neoforge-21.1.265", "1.20.1-forge-47.4.0", "forge-52.1.0"].map(String::from).to_vec();
+        let mc = |v: &str| Some(if v.starts_with("neoforge") { "1.21.1" } else if v.starts_with("1.20.1") { "1.20.1" } else { "1.21.4" }.to_string());
+        assert_eq!(installed_loader("neoforge-21.1.265", &l, mc).as_deref(), Some("neoforge-21.1.265"));
+        assert_eq!(installed_loader("1.21.1-neoforge-21.1.265", &l, mc).as_deref(), Some("neoforge-21.1.265"));
+        assert_eq!(installed_loader("1.20.1-forge-47.4.0", &l, mc).as_deref(), Some("1.20.1-forge-47.4.0"));
+        for bad in ["1.20.1-neoforge-21.1.265", "1.21.1-neoforge", "neoforge", "x", "?", "../neoforge-21.1.265", "1.21.1-forge-52.1.0"] {
+            assert_eq!(installed_loader(bad, &l, mc), None, "{bad}");
+        }
+    }
+    #[test]
+    fn t0_priority_needs_a_reason_and_refuses_others() {
+        assert_eq!(t0_reason(&json!({})).unwrap(), None);
+        assert!(t0_reason(&json!({"priority": "t0"})).unwrap_err().contains("needs a reason"));
+        assert!(t0_reason(&json!({"priority": "t0", "reason": "  fix  "})).is_err());
+        assert_eq!(t0_reason(&json!({"priority": "t0", "reason": "crash on load: proves the fix"})).unwrap().as_deref(), Some("crash on load: proves the fix"));
+        assert!(t0_reason(&json!({"priority": "high", "reason": "crash on load: proves the fix"})).unwrap_err().contains("unknown"));
+        assert!(t0_reason(&json!({"priority": 0, "reason": "crash on load: proves the fix"})).unwrap_err().contains("must be a string"));
+        assert!(t0_reason(&json!({"reason": "crash on load: proves the fix"})).unwrap_err().contains("only for priority"));
+        assert!(t0_reason(&json!({"priority": "t0", "reason": "--wait crash on load"})).unwrap_err().contains("start with '-'"));
+        assert!(t0_reason(&json!({"priority": "t0", "reason": 12345678})).unwrap_err().contains("must be text"));
+        assert_eq!(t0_reason(&json!({"priority": null, "reason": null})).unwrap(), None);
+        assert!(t0_reason(&json!({"priority": "t0", "reason": "12345678 x9"})).unwrap_err().contains("needs words"));
+        assert!(t0_reason(&json!({"priority": "t0", "reason": "fix 1234567"})).unwrap_err().contains("needs words"));
+        // r3 #7: a restart resubmits without the skip; r3 #8: gate refuses a priority instead of ignoring it.
+        let (a, had) = without_t0(json!({"copy": "x", "priority": "t0", "reason": "crash on load: proves the fix"}));
+        assert!(had && a == json!({"copy": "x"}));
+        assert!(!without_t0(json!({"copy": "x"})).1);
+        assert!(gate(&json!({"owner": "Obelisk", "priority": "t0", "reason": "crash on load: proves the fix"}), &Default::default()).unwrap_err().contains("can't skip"));
+        assert!(gate(&json!({"owner": "Obelisk", "priority": "high"}), &Default::default()).unwrap_err().contains("unknown"));
+    }
+
+    #[test]
+    fn queue_label_refused_at_submit_over_50() {
+        assert!(queue_label_ok("Encounters - checking spawn rates near villages").is_ok());
+        assert!(queue_label_ok("Vantage - gate: load check of new build").is_ok());
+        assert!(queue_label_ok("Vantage - gate run of the scope zoom with every optional mod switched on").is_ok());
+        assert!(queue_label_ok("Vantage - scope zoom on new build - gate: load check of new build").unwrap_err().contains("limit is 50"));
+        assert!(queue_label_ok("Encounters - spawn table check - checking spawn rates near villages").unwrap_err().contains("\"Encounters\""));
+    }
+
+    #[test]
+    fn hang_cause_names_starvation_and_the_openal_bystander() {
+        // A thread block: name, native id, cpu ms, elapsed s, OS state word, Java state, frames (and lock lines).
+        let th = |name: &str, nid: u32, cpu: f64, el: f64, os: &str, state: &str, frames: &str| format!(
+            "\"{name}\" #1 [1] prio=5 os_prio=0 cpu={cpu:.2}ms elapsed={el:.2}s tid=0x1 nid={nid} {os}  [0x1]\n   java.lang.Thread.State: {state}\n\tat {frames}\n");
+        let al = "org.lwjgl.system.JNI.invokePP(org.lwjgl@3.3.3+5/Native Method)\n\tat org.lwjgl.openal.ALC10.nalcGetString(org.lwjgl.openal@3.3.3+5/ALC10.java:419)";
+        let java = "java.util.HashMap.get(java.base@21.0.7/HashMap.java:564)";
+        let native = "org.lwjgl.system.JNI.invokeV(org.lwjgl@3.3.3+5/Native Method)";
+        let dump = |ts: Vec<String>| format!("2026-12-05 19:58:54\nFull thread dump OpenJDK:\n\n{}", ts.join("\n"));
+        let join = |v: Vec<String>| v.join("\n\n==== next sample ====\n\n");
+        let sample = |w: f64, r: f64, el: f64| dump(vec![
+            th("Worker-Main-19", 45, w, el, "runnable", "RUNNABLE", java),
+            th("Render thread", 2, r, el + 170.0, "runnable", "RUNNABLE", native),
+            th("IO-Worker-1", 77, 0.0, el, "runnable", "RUNNABLE", al)]);
+        let bystander = "a sound-device check (OpenAL) was waiting on Windows audio, but no game thread waited on it";
+        // Job 6378: the baking worker ran 31 ms in 7.4 s and the whole game 3% of a core; the sound check held nobody.
+        let starved = join(vec![sample(406.25, 12000.0, 120.3), sample(421.88, 12156.0, 125.3), sample(437.5, 12200.0, 127.7)]);
+        let c = hang_cause(&starved, Some(7.1), false, None).unwrap();
+        assert!(c.starts_with("starved, not a mod hang: Worker-Main-19 had work ready but ran 0.4% of the time over 7 s and the whole game got 3% of one core; free RAM was 7.1 GB")
+            && c.contains("other programs had the CPU") && !c.contains("paging") && c.ends_with(bystander), "{c}");
+        assert!(hang_cause(&starved, Some(1.5), false, None).unwrap().contains("short of memory (free RAM 1.5 GB at the kill), so Windows was paging"));
+        assert!(hang_cause(&starved, None, false, None).unwrap().contains("the PC was busy or short of memory"));
+        // Busy: no starvation, the sound check is still no cause.
+        let busy = join(vec![sample(400.0, 0.0, 120.0), sample(5400.0, 0.0, 126.0)]);
+        assert_eq!(hang_cause(&busy, None, false, None).unwrap(), format!("not found in the thread samples; {bystander}, so it is not the cause"));
+        // A thread the OS has parked (class init, a monitor) is not "ready", whatever Java's state line says.
+        let parked = starved.replace("nid=45 runnable", "nid=45 in Object.wait()").replace("ALC10", "X");
+        assert_eq!(hang_cause(&parked, None, false, None), None);
+        // The Render thread spinning in mod code while another thread sits ready: never "starved"; in a world, the Render thread is named.
+        let spin = |r: f64, w: f64, el: f64| dump(vec![th("Render thread", 2, r, el, "runnable", "RUNNABLE", "com.mod.Loop.tick(Loop.java:9)"),
+            th("Netty Epoll", 9, w, el, "runnable", "RUNNABLE", java)]);
+        let spinning = join(vec![spin(1000.0, 5.0, 100.0), spin(4000.0, 5.0, 103.0)]);
+        assert_eq!(hang_cause(&spinning, None, false, None).unwrap(), "not found; while loading, the Render thread used 100% of a core and stayed at com.mod.Loop.tick(Loop.java:9)");
+        assert_eq!(hang_cause(&spinning, None, true, None).unwrap(), "not found; the Render thread used 100% of a core and stayed at com.mod.Loop.tick(Loop.java:9)");
+        // A full heap: the collector ate the CPU (job 4052), not starvation.
+        let gc = |g: f64, el: f64| dump(vec![th("ZWorkerOld#0", 10, g, el, "runnable", "RUNNABLE", java).replace(" #1 [1] prio=5", ""),
+            th("ZWorkerOld#1", 11, g, el, "runnable", "RUNNABLE", java).replace(" #1 [1] prio=5", ""),
+            th("Logging-Cleaner", 12, 1.0, el, "runnable", "RUNNABLE", java)]);
+        let thrash = join(vec![gc(1000.0, 50.0), gc(7000.0, 53.0)]);
+        let c = hang_cause(&thrash, Some(7.0), false, Some(" ZHeap           used 3072M, capacity 3072M, max capacity 3072M
+")).unwrap();
+        // Each thread is capped at one core (review r4 #16): two collector threads read 200%.
+        assert!(c.starts_with("the Java heap was full (3072 of 3072 MB used): the garbage collector used 200% of a core"), "{c}");
+        // The collector busy with room to spare (G1 marking during a load), or no heap file: not called full.
+        let g1 = "garbage-first heap   total reserved 2097152K, committed 1966080K, used 667265K [0x0000000080000000, 0x0000000100000000)";
+        assert_eq!(hang_cause(&thrash, Some(7.0), false, Some(g1)), None);
+        assert_eq!(hang_cause(&thrash, Some(7.0), false, None), None);
+        // The sound system holding the game: the Render thread inside OpenAL in every sample, or waiting on the stuck check's lock.
+        let in_al = |el: f64| dump(vec![th("Render thread", 2, 10.0, el, "runnable", "RUNNABLE", al)]);
+        let c = hang_cause(&join(vec![in_al(10.0), in_al(13.0)]), None, true, None).unwrap();
+        assert!(c.starts_with("the sound system: the game's Render thread waited inside OpenAL in every sample (held up by Windows audio or the audio driver), at org.lwjgl.openal.ALC10.nalcGetString") && !c.contains("not the cause"), "{c}");
+        let held = |el: f64| dump(vec![th("IO-Worker-1", 77, 0.0, el, "runnable", "RUNNABLE", &format!("{al}\n\t- locked <0x00000006ab> (a com.mojang.blaze3d.audio.Library)")),
+            th("Render thread", 2, 10.0, el, "waiting for monitor entry", "BLOCKED (on object monitor)",
+               "com.mojang.blaze3d.audio.Library.update(Library.java:1)\n\t- waiting to lock <0x00000006ab> (a com.mojang.blaze3d.audio.Library)")]);
+        assert_eq!(hang_cause(&join(vec![held(10.0), held(13.0)]), None, true, None).unwrap(),
+            "the sound system: the Render thread waited on a lock held by a sound-device check (OpenAL) stuck in Windows audio in every sample");
+        // Two threads with one name are told apart by native id.
+        let dup = |a: f64, b: f64, el: f64| dump(vec![th("pool-1-thread-1", 5, a, el, "runnable", "RUNNABLE", java),
+            th("pool-1-thread-1", 6, b, el + 190.0, "runnable", "RUNNABLE", java)]);
+        let c = hang_cause(&join(vec![dup(10.0, 20.0, 10.0), dup(11.0, 21.0, 13.0)]), None, false, None).unwrap();
+        assert!(c.contains("over 3 s"), "{c}");
+        // Round 2 of the review. The older G1 heap line (JDK 17): the max is the reserved range, not the committed total.
+        assert_eq!(heap_fill("garbage-first heap   total 5345280K, used 4271711K [0x680000000, 0x800000000)").map(|(u, m)| (u.round(), m)), Some((4172.0, 6144.0)));
+        assert_eq!(heap_fill(" PSYoungGen      total 611840K, used 0K [0x0000000795580000, 0x00000007c0000000, 0x00000007c0000000)"), None);
+        // A full heap with a mod thread busy allocating names that thread, not "the game waited".
+        let leak = |r: f64, g: f64, el: f64| dump(vec![th("Render thread", 2, r, el, "runnable", "RUNNABLE", "com.mod.Leak.tick(Leak.java:3)"),
+            th("ZWorkerOld#0", 10, g, el, "runnable", "RUNNABLE", java).replace(" #1 [1] prio=5", "")]);
+        let c = hang_cause(&join(vec![leak(0.0, 0.0, 50.0), leak(3000.0, 3600.0, 53.0)]), None, true, Some("ZHeap used 2830M, capacity 3072M, max capacity 3072M")).unwrap();
+        assert!(c.contains("while Render thread ran 100% of a core at com.mod.Leak.tick(Leak.java:3)") && !c.contains("game waited"), "{c}");
+        // In a world, the frame limiter idling is said plainly, and the Render thread's own frame is named past the plumbing.
+        let idle = |el: f64| dump(vec![th("Render thread", 2, 10.0, el, "runnable", "RUNNABLE",
+            &format!("{native}
+	at org.lwjgl.glfw.GLFW.glfwWaitEventsTimeout(GLFW.java:3509)
+	at com.mojang.blaze3d.systems.RenderSystem.limitDisplayFPS(RenderSystem.java:162)"))]);
+        assert!(hang_cause(&join(vec![idle(10.0), idle(13.0)]), None, true, None).unwrap().contains("idling in the frame limiter"));
+        let gl = |el: f64, f: &str| dump(vec![th("Render thread", 2, el * 1000.0, el, "runnable", "RUNNABLE", &format!("{native}
+	at org.lwjgl.opengl.GL11C.glClear(GL11C.java:1)
+	at {f}"))]);
+        assert_eq!(hang_cause(&join(vec![gl(10.0, "a.B.x(B.java:1)"), gl(13.0, "a.C.y(C.java:2)")]), None, true, None).unwrap(),
+            "not found; the Render thread used 100% of a core and moved, last at a.C.y(C.java:2)");
+        // The Render thread parked inside the sound engine (a ReentrantLock nobody is listed as holding), or busy in OpenAL calls.
+        let parked_snd = |el: f64| dump(vec![th("Render thread", 2, 10.0, el, "waiting on condition", "WAITING (parking)",
+            "jdk.internal.misc.Unsafe.park(java.base@21.0.7/Native Method)
+	at java.util.concurrent.locks.ReentrantLock.lock(ReentrantLock.java:1)
+	at com.mojang.blaze3d.audio.Library.update(Library.java:1)"),
+            th("IO-Worker-1", 77, 0.0, el, "runnable", "RUNNABLE", al)]);
+        let c = hang_cause(&join(vec![parked_snd(10.0), parked_snd(13.0)]), None, true, None).unwrap();
+        assert!(c.starts_with("the sound system: the game's Render thread waited in the sound engine in every sample, at com.mojang.blaze3d.audio.Library.update") && !c.contains("not the cause"), "{c}");
+        let busy_snd = |el: f64| dump(vec![th("Render thread", 2, el * 1000.0, el, "runnable", "RUNNABLE",
+            "org.lwjgl.system.JNI.invokeV(Native Method)
+	at org.lwjgl.openal.EXTEfx.alEffectf(EXTEfx.java:1)
+	at com.soundmod.Reverb.apply(Reverb.java:7)")]);
+        assert!(hang_cause(&join(vec![busy_snd(10.0), busy_snd(13.0)]), None, true, None).unwrap()
+            .starts_with("the sound system: the game's Render thread was busy in OpenAL calls (100% of a core) in every sample, called from com.soundmod.Reverb.apply"));
+        // The sound-device check in one sample only is no bystander; a reused thread id is not the same thread.
+        let once = join(vec![sample(400.0, 0.0, 120.0), sample(5400.0, 0.0, 126.0).replace("ALC10", "X")]);
+        assert_eq!(hang_cause(&once, None, false, None), None);
+        let reuse = join(vec![sample(400.0, 5000.0, 120.0), sample(400.0, 5000.0, 125.0).replace("Worker-Main-19", "Netty Epoll").replace("ALC10", "X")]);
+        assert_eq!(hang_cause(&reuse.replace("ALC10", "X"), None, false, None), None);
+        // A thread name holding a quote and a space is kept whole.
+        assert_eq!(sample_threads(&th("weird\" name é", 3, 1.0, 1.0, "runnable", "RUNNABLE", java))[0].name, "weird\" name é");
+        // Under a second between samples, a thread missing from one, or one sample: no verdict.
+        assert_eq!(hang_cause(&join(vec![sample(400.0, 0.0, 120.0), sample(400.0, 0.0, 120.5)]).replace("ALC10", "X"), None, true, None), None);
+        assert_eq!(hang_cause(&sample(400.0, 0.0, 120.0).replace("ALC10", "X"), None, true, None), None);
+        let gone = join(vec![sample(400.0, 0.0, 120.0), sample(400.0, 0.0, 125.0).replace("nid=45", "nid=46")]);
+        assert!(!hang_cause(&gone.replace("ALC10", "X"), None, false, None).is_some_and(|c| c.contains("Worker-Main")));
+        // A deadlock wins, and needs no free-RAM reading.
+        let dl = format!("{}\nFound one Java-level deadlock:\n=============================\n", sample(1.0, 1.0, 1.0));
+        assert!(hang_cause(&dl, None, false, None).unwrap().starts_with("a Java-level deadlock"));
+        // The real dumps, where they are still on this PC: job 6378 (starved) and job 4052 (full heap).
+        if let Ok(t) = std::fs::read_to_string("C:/mcw/obelisk-runs/lp-lean/threads-1796522341.txt") {
+            let c = hang_cause(&t, None, false, None).unwrap();
+            assert!(c.starts_with("starved, not a mod hang: Worker-Main-19 had work ready but ran 0.4% of the time over 7 s") && c.ends_with(bystander), "{c}");
+        }
+        let real = |copy: &str, n: &str| Some((std::fs::read_to_string(format!("C:/mcw/obelisk-runs/{copy}/threads-{n}.txt")).ok()?,
+            std::fs::read_to_string(format!("C:/mcw/obelisk-runs/{copy}/heapinfo-{n}.txt")).ok()?));
+        if let Some((t, h)) = real("dtc-test", "1795851659") {
+            let c = hang_cause(&t, None, false, Some(&h)).unwrap();
+            assert!(c.starts_with("the Java heap was full (3072 of 3072 MB used)"), "{c}");
+        }
+        if let Some((t, h)) = real("boundless-deriv", "1794950493") {
+            assert_eq!(hang_cause(&t, None, false, Some(&h)), None);
+        }
+    }
+    #[test]
+    fn perf_runs_get_the_perf_wall() {
+        // Jobs 6357 (hold 100, timeout 600) and 6291 (hold 120): killed at 340/360 s with a ~320 s load.
+        assert_eq!(run_wall(Some(100), 600, true, true, true), PERF_WALL);
+        assert_eq!(run_wall(Some(120), MAX_TIMEOUT, false, true, true), PERF_WALL);
+        assert_eq!(run_wall(None, MAX_TIMEOUT, false, true, true), PERF_WALL);
+        // A smaller asked limit still wins, but never below the load allowance plus the hold.
+        assert_eq!(run_wall(Some(60), 400, true, true, true), 400);
+        assert_eq!(run_wall(Some(60), 200, true, true, true), LOAD_ALLOWANCE + 60);
+        // Measured but not perf (args.measured, fps props, stress) with a hold: still 240 s + hold, no way round the
+        // in-world rule.
+        assert_eq!(run_wall(Some(120), MAX_TIMEOUT, false, true, false), LOAD_ALLOWANCE + 120);
+        // Non-perf runs keep the load allowance plus the hold, capped at load + in-world + grace.
+        assert_eq!(run_wall(Some(100), MAX_TIMEOUT, false, false, false), LOAD_ALLOWANCE + 100);
+        assert_eq!(run_wall(None, MAX_TIMEOUT, false, false, false), LOAD_ALLOWANCE + IN_WORLD_CAP + QUIT_GRACE);
+        assert!(autobench_prop("-Doptimal.autobench=MyWorld") && autobench_prop("-Dspeedloader.autobench=new:1") && !autobench_prop("-Doptimal.hold=100"));
+        // The eta never goes over benchlock's slot: an exclusive perf run (no --measured) asks 10, not 11.
+        assert_eq!(bench_eta(8, PERF_WALL, true, true), BENCH_SLOT);
+        assert_eq!(bench_eta(30, PERF_WALL, true, false), BENCH_SLOT_MEASURED);
+        assert_eq!(bench_eta(3, PERF_WALL, true, false), 11);
+        assert_eq!(bench_eta(30, LOAD_ALLOWANCE + IN_WORLD_CAP + QUIT_GRACE, false, false), 8);
+        assert_eq!(bench_eta(2, 375, false, false), 2);
+    }
+    #[test]
+    fn deaths_in_log() {
+        let log = "[02:00:01] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] ObeliskTest joined the game\n\
+                   [02:00:04] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] ObeliskTest left the confines of this world\n\
+                   [02:00:05] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] <ObeliskTest> hi\n\
+                   [02:00:06] [Render thread/INFO] [minecraft/ChatComponent]: [System] [CHAT] ObeliskTest has made the advancement [x]\n";
+        assert_eq!(player_deaths(log), vec!["[02:00:04] ObeliskTest left the confines of this world".to_string()]);
+        assert!(player_deaths("").is_empty());
+    }
+
+    #[test]
+    fn label_punctuation() {
+        assert!(label("do dirt squares on dacite go?", "purpose").is_ok());
+        assert!(label("pot loot once; adventure keeps pot", "purpose").is_ok());
+        for bad in ["a\"b", "a`b", "a$b", "a|b", "a&b", "a<b", "a
+b", ""] {
+            assert!(label(bad, "purpose").is_err(), "{bad}");
+        }
+    }
+    #[test]
     fn diag_allow_list() {
         let ok = json!({ "diag": ["-XX:+UnlockDiagnosticVMOptions", "-XX:+SafepointTimeout", "-XX:SafepointTimeoutDelay=200",
             "-XX:HandshakeTimeout=500", "-Xlog:safepoint*=info,handshake*=info:file=logs/safepoint.log:uptime,tid"] });
@@ -3831,5 +4663,26 @@ fov:0.0
         let d = std::fs::read_to_string(dir.join("configureddefaults").join("options.txt")).unwrap();
         assert!(d.contains("soundCategory_master:0.0") && !d.contains("0.5") && d.contains("fov:0.0"), "{d}");
         assert!(std::fs::read_to_string(dir.join("options.txt")).unwrap().contains("soundCategory_master:0.0"));
+    }
+
+    #[test]
+    fn hang_cause_follows_locks_and_sound_trails_r5() {
+        // Crafted dumps from the round-5 review (testdata/hang), each the shape a real jcmd Thread.print -l gives.
+        let c = |d: &str| crate::control::hang_cause(d, Some(7.0), true, None).unwrap_or_default();
+        // A java.util.concurrent lock: its owner shows only under "Locked ownable synchronizers" (r5 #12).
+        assert!(c(include_str!("testdata/hang/threads-r6-reentrantl.txt")).starts_with("the Render thread waited in every sample for a lock held by Chunk-Worker-1, which was at com.example.chunks.ChunkCache.evict"));
+        // A thread back from wait() still shows "- locked" on its frame: the one re-locking is not the holder (r5 #1).
+        assert!(c(include_str!("testdata/hang/threads-r6-relock.txt")).contains("held by Mod-Rebuilder, which was at com.example.rebuild.Rebuilder.loop"));
+        // Holders that wait in turn are followed to the one that runs (r5 #11), and to a deadlock behind them.
+        assert!(c(include_str!("testdata/hang/threads-r6-chain.txt")).contains("held by Mid-Thread, which waited on a lock held by Spinner, which was at com.example.net.Store.compact"));
+        assert!(c(include_str!("testdata/hang/threads-r6-dlbehind.txt")).contains("held by Worker-A, which was in a Java-level deadlock between Worker-A, Worker-B"));
+        // A lock holder the PC starved: starved, not the holder's mod.
+        assert!(c(include_str!("testdata/hang/threads-r6-starvedholder.txt")).starts_with("starved, not a mod hang"));
+        // The sound check held the Render thread only at the end: one last sample is a side note, the last two the cause.
+        let last = c(include_str!("testdata/hang/threads-r6-sndlast.txt"));
+        assert!(last.starts_with("not found;") && last.ends_with("the Render thread waited on it only in the last of 3 samples"), "{last}");
+        assert!(c(include_str!("testdata/hang/threads-r4-waitlate.txt")).starts_with("the sound system: the Render thread waited on a lock held by a sound-device check"));
+        // Waited earlier but not in the last sample: said once, without contradicting itself (r5 #16).
+        assert!(c(include_str!("testdata/hang/threads-r4-waitpartial.txt")).ends_with("the Render thread waited on it in 2 of 3 samples, but not in the last"));
     }
 }

@@ -69,9 +69,12 @@ mod tests {
             .map(|p| p.join("bin").join("jcmd.exe")).find(|p| p.exists())
     }
 
+    /// jcmd processes this test started (its children): one another program runs meanwhile (a heap check on a
+    /// game) is not ours and must not fail the build (12-05: "0 before, 1 after" with none left a second later).
     fn jcmds() -> usize {
-        let o = std::process::Command::new("tasklist").args(["/FI", "IMAGENAME eq jcmd.exe", "/FO", "CSV", "/NH"]).output().unwrap();
-        String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.to_ascii_lowercase().contains("jcmd.exe")).count()
+        let q = format!("@(Get-CimInstance Win32_Process -Filter \"Name='jcmd.exe' AND ParentProcessId={}\").Count", std::process::id());
+        let o = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &q]).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().parse().expect("jcmd count")
     }
 
     /// Hostile: a game that's gone, and one frozen solid (suspended, so jcmd's attach never gets an answer). Neither

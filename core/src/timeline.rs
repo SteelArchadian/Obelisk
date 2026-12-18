@@ -53,7 +53,7 @@ const LOG_MARKS: &[(&str, &str)] = &[
     ("Stopping!", "quit"),
 ];
 
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -94,6 +94,28 @@ pub fn local_offset_ms() -> i64 {
 
 #[cfg(not(windows))]
 pub fn local_offset_ms() -> i64 { 0 }
+
+/// A local wall-clock time -> Unix ms, using the daylight-saving rule of that date (not today's offset).
+#[cfg(windows)]
+pub fn local_to_unix_ms(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Option<i64> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct St { y: u16, mo: u16, dow: u16, d: u16, h: u16, mi: u16, s: u16, ms: u16 }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn TzSpecificLocalTimeToSystemTime(tz: *const u8, local: *const St, utc: *mut St) -> i32;
+    }
+    let local = St { y: u16::try_from(y).ok()?, mo: mo as u16, dow: 0, d: d as u16, h: h as u16, mi: mi as u16, s: s as u16, ms: 0 };
+    let mut utc = St::default();
+    if unsafe { TzSpecificLocalTimeToSystemTime(std::ptr::null(), &local, &mut utc) } == 0 { return None; }
+    Some(((days_from_civil(utc.y as i64, utc.mo as i64, utc.d as i64) * 24 + utc.h as i64) * 60 + utc.mi as i64) * 60_000 + utc.s as i64 * 1000)
+}
+
+/// No zone rules here: the caller falls back to the file's own date (the app ships for Windows).
+#[cfg(not(windows))]
+pub fn local_to_unix_ms(_y: i64, _mo: i64, _d: i64, _h: i64, _mi: i64, _s: i64) -> Option<i64> {
+    None
+}
 
 /// The milestones in a log's text, plus `logStart` for its first line. Times are Unix ms.
 pub fn parse_log(text: &str, offset_ms: i64) -> Vec<Mark> {

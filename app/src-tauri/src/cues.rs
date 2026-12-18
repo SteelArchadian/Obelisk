@@ -1,8 +1,8 @@
 //! Social sound cues (obelisk-social/OUTLINE.md, "Sound cues"): one small family of glassy chimes, all in F# major
 //! pentatonic so they sound like a set, apart from the update jingles. The social framework calls `cue(id)` for each
 //! event; settings decide whether and how loud it plays. Settings key `cues`:
-//! `{ on: bool, volume: 0-100, dnd: bool, muted: [ids] }` (defaults on, 50, off, none), set in Settings → Sound. With
-//! `muteInactive` on (the default) no cue plays while another window is in front. A sound theme (sfx.rs) plays the same
+//! `{ on: bool, volume: 0-100, dnd: bool, muted: [ids] }` (defaults on, 50, off, none), set in Settings → Sound. No cue
+//! plays unless Obelisk is the window in front with the screen unlocked (sound::muted_now). A sound theme (sfx.rs) plays the same
 //! shapes on its own instrument: setting `soundTheme`, or with it "custom", `soundPicks[id]` for each cue.
 
 use crate::sfx::{Kit, CHIMES};
@@ -31,14 +31,10 @@ pub fn cue(app: &tauri::AppHandle, id: &str) {
     let muted = get("muted").and_then(|v| v.as_array()).is_some_and(|m| m.iter().any(|v| v.as_str() == Some(id)));
     let invite = id == "invite";
     // Do Not Disturb silences everything but invites; the master switch and a muted cue silence even those.
-    if !on || muted || (dnd && !invite) || crate::sound::muted_now(app, &s) { return }
+    // And nothing at all unless Obelisk is the window in front with the screen unlocked (user, 12-05), so never over a game.
+    if !on || muted || (dnd && !invite) || crate::sound::muted_now() { return }
     let Some(&(_, _, synth)) = CUES.iter().find(|c| c.0 == id) else { return };
-    let mut volume = crate::sound::gain(get("volume").and_then(|v| v.as_f64()).unwrap_or(50.0));
-    if !invite && game_in_front() {
-        // While playing: the small stuff is skipped, the rest is played at a third of its level.
-        if matches!(id, "friend_online" | "message_sent" | "reconnected") { return }
-        volume /= 3.0;
-    }
+    let volume = crate::sound::gain(get("volume").and_then(|v| v.as_f64()).unwrap_or(50.0));
     if !fresh(id) { return }
     let kit = kit_for(&s, id);
     std::thread::spawn(move || {
@@ -51,7 +47,8 @@ pub fn cue(app: &tauri::AppHandle, id: &str) {
 #[tauri::command]
 pub fn cue_preview(app: tauri::AppHandle, id: String, theme: Option<String>) -> Result<(), String> {
     let synth = CUES.iter().find(|c| c.0 == id).ok_or_else(|| format!("No cue called \"{id}\""))?.2;
-    let s = crate::settings_value(&app);
+    if crate::sound::muted_now() { return Err(crate::sound::QUIET.into()) }
+    let s =crate::settings_value(&app);
     let kit = match theme { Some(t) => crate::sfx::kit(&t).unwrap_or(CHIMES), None => kit_for(&s, &id) };
     let volume = crate::sound::gain(s.pointer("/cues/volume").and_then(|v| v.as_f64()).unwrap_or(50.0));
     std::thread::spawn(move || crate::sound::play(&crate::sound::scale(synth(&kit), volume)));
@@ -81,37 +78,6 @@ fn fresh(id: &str) -> bool {
     }
     true
 }
-
-/// Whether the window in front belongs to Java (Minecraft or another game), so cues stay out of the way.
-#[cfg(windows)]
-fn game_in_front() -> bool {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetForegroundWindow() -> isize;
-        fn GetWindowThreadProcessId(h: isize, pid: *mut u32) -> u32;
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
-        fn QueryFullProcessImageNameW(p: isize, flags: u32, name: *mut u16, len: *mut u32) -> i32;
-        fn CloseHandle(h: isize) -> i32;
-    }
-    unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
-        let p = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, 0, pid);
-        if p == 0 { return false }
-        let mut buf = [0u16; 512];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(p, 0, buf.as_mut_ptr(), &mut len) != 0;
-        CloseHandle(p);
-        let exe = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
-        ok && exe.rsplit(['\\', '/']).next().is_some_and(|f| f.starts_with("java"))
-    }
-}
-
-#[cfg(not(windows))]
-fn game_in_front() -> bool { false }
 
 // ---- the cues: glass chimes on F# major pentatonic (F# G# A# C# D#), each shape telling its event ----
 

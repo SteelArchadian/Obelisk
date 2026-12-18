@@ -1,0 +1,67 @@
+2026-12-05 19:58:54
+Full thread dump OpenJDK 64-Bit Server VM (21.0.7+6-LTS mixed mode):
+
+"Render thread" #1 [2] daemon prio=5 os_prio=0 cpu=5000.00ms elapsed=100.00s tid=0x1 nid=2 waiting for monitor entry  [0x1]
+   java.lang.Thread.State: BLOCKED (on object monitor)
+	at com.mojang.blaze3d.audio.Library.update(Library.java:1)
+	- waiting to lock <0x00000000bbbb> (a com.mojang.blaze3d.audio.Library)
+	at net.minecraft.client.Minecraft.runTick(Minecraft.java:1220)
+	at net.minecraft.client.Minecraft.run(Minecraft.java:807)
+	at net.minecraft.client.main.Main.main(Main.java:230)
+
+"Sound device check" #50 [50] daemon prio=5 os_prio=0 cpu=10.00ms elapsed=100.00s tid=0x1 nid=50 runnable  [0x1]
+   java.lang.Thread.State: RUNNABLE
+	at org.lwjgl.system.JNI.invokePP(Native Method)
+	at org.lwjgl.openal.ALC10.nalcGetString(ALC10.java:1)
+	at com.mojang.blaze3d.audio.Library.isCurrentDeviceDisconnected(Library.java:1)
+	- locked <0x00000000bbbb> (a com.mojang.blaze3d.audio.Library)
+	at java.lang.Thread.run(Thread.java:1583)
+
+JNI global refs: 10, weak refs: 0
+
+
+==== next sample ====
+2026-12-05 19:58:54
+Full thread dump OpenJDK 64-Bit Server VM (21.0.7+6-LTS mixed mode):
+
+"Render thread" #1 [2] daemon prio=5 os_prio=0 cpu=5000.00ms elapsed=103.00s tid=0x1 nid=2 waiting for monitor entry  [0x1]
+   java.lang.Thread.State: BLOCKED (on object monitor)
+	at com.mojang.blaze3d.audio.Library.update(Library.java:1)
+	- waiting to lock <0x00000000bbbb> (a com.mojang.blaze3d.audio.Library)
+	at net.minecraft.client.Minecraft.runTick(Minecraft.java:1220)
+	at net.minecraft.client.Minecraft.run(Minecraft.java:807)
+	at net.minecraft.client.main.Main.main(Main.java:230)
+
+"Sound device check" #50 [50] daemon prio=5 os_prio=0 cpu=10.00ms elapsed=103.00s tid=0x1 nid=50 runnable  [0x1]
+   java.lang.Thread.State: RUNNABLE
+	at org.lwjgl.system.JNI.invokePP(Native Method)
+	at org.lwjgl.openal.ALC10.nalcGetString(ALC10.java:1)
+	at com.mojang.blaze3d.audio.Library.isCurrentDeviceDisconnected(Library.java:1)
+	- locked <0x00000000bbbb> (a com.mojang.blaze3d.audio.Library)
+	at java.lang.Thread.run(Thread.java:1583)
+
+JNI global refs: 10, weak refs: 0
+
+
+==== next sample ====
+2026-12-05 19:58:54
+Full thread dump OpenJDK 64-Bit Server VM (21.0.7+6-LTS mixed mode):
+
+"Render thread" #1 [2] daemon prio=5 os_prio=0 cpu=106000.00ms elapsed=106.00s tid=0x1 nid=2 runnable  [0x1]
+   java.lang.Thread.State: RUNNABLE
+	at com.example.loop.Mod.tick(Mod.java:42)
+	at net.minecraft.client.Minecraft.tick(Minecraft.java:1800)
+	at net.minecraft.client.Minecraft.runTick(Minecraft.java:1220)
+	at net.minecraft.client.Minecraft.run(Minecraft.java:807)
+	at net.minecraft.client.main.Main.main(Main.java:230)
+
+"Sound device check" #50 [50] daemon prio=5 os_prio=0 cpu=10.00ms elapsed=106.00s tid=0x1 nid=50 runnable  [0x1]
+   java.lang.Thread.State: RUNNABLE
+	at org.lwjgl.system.JNI.invokePP(Native Method)
+	at org.lwjgl.openal.ALC10.nalcGetString(ALC10.java:1)
+	at com.mojang.blaze3d.audio.Library.isCurrentDeviceDisconnected(Library.java:1)
+	- locked <0x00000000bbbb> (a com.mojang.blaze3d.audio.Library)
+	at java.lang.Thread.run(Thread.java:1583)
+
+JNI global refs: 10, weak refs: 0
+

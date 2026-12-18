@@ -33,7 +33,7 @@
   });
   $effect(() => {
     // Any change to the music settings (or pausing) brings the player in line.
-    void [settings.music.on, settings.music.source, settings.music.track, settings.music.folder, JSON.stringify(settings.music.skip), JSON.stringify(settings.music.skipFiles), settings.muteInactive, settings.music.volume, music.paused];
+    void [settings.music.on, settings.music.source, settings.music.track, settings.music.folder, JSON.stringify(settings.music.skip), JSON.stringify(settings.music.skipFiles), settings.music.volume, music.paused];
     sync();
   });
   $effect(navSound);

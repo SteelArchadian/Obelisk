@@ -1,0 +1,89 @@
+2026-12-05 19:58:54
+Full thread dump OpenJDK 64-Bit Server VM (21.0.7+6-LTS mixed mode):
+
+"Render thread" #2 [2] daemon prio=5 os_prio=0 cpu=5000.00ms elapsed=100.00s tid=0x1 nid=2 waiting on condition  [0x1]
+   java.lang.Thread.State: WAITING (parking)
+	at jdk.internal.misc.Unsafe.park(java.base@21.0.7/Native Method)
+	- parking to wait for  <0x00000000eeee> (a java.util.concurrent.locks.ReentrantLock$NonfairSync)
+	at java.util.concurrent.locks.LockSupport.park(java.base@21.0.7/LockSupport.java:221)
+	at java.util.concurrent.locks.AbstractQueuedSynchronizer.acquire(java.base@21.0.7/AbstractQueuedSynchronizer.java:754)
+	at java.util.concurrent.locks.ReentrantLock$Sync.lock(java.base@21.0.7/ReentrantLock.java:153)
+	at java.util.concurrent.locks.ReentrantLock.lock(java.base@21.0.7/ReentrantLock.java:322)
+	at com.example.chunks.ChunkCache.get(ChunkCache.java:70)
+	at net.minecraft.client.Minecraft.tick(Minecraft.java:1800)
+	at net.minecraft.client.Minecraft.runTick(Minecraft.java:1220)
+	at net.minecraft.client.Minecraft.run(Minecraft.java:807)
+	at net.minecraft.client.main.Main.main(Main.java:230)
+
+"Chunk-Worker-1" #60 [60] daemon prio=5 os_prio=0 cpu=0.00ms elapsed=100.00s tid=0x1 nid=60 runnable  [0x1]
+   java.lang.Thread.State: RUNNABLE
+	at com.example.chunks.ChunkCache.evict(ChunkCache.java:200)
+	at java.lang.Thread.run(java.base@21.0.7/Thread.java:1583)
+
+   Locked ownable synchronizers:
+	- <0x00000000eeee> (a java.util.concurrent.locks.ReentrantLock$NonfairSync)
+
+JNI global refs: 10, weak refs: 0
+
+
+
+==== next sample ====
+
+2026-12-05 19:58:54
+Full thread dump OpenJDK 64-Bit Server VM (21.0.7+6-LTS mixed mode):
+
+"Render thread" #2 [2] daemon prio=5 os_prio=0 cpu=5000.00ms elapsed=101.50s tid=0x1 nid=2 waiting on condition  [0x1]
+   java.lang.Thread.State: WAITING (parking)
+	at jdk.internal.misc.Unsafe.park(java.base@21.0.7/Native Method)
+	- parking to wait for  <0x00000000eeee> (a java.util.concurrent.locks.ReentrantLock$NonfairSync)
+	at java.util.concurrent.locks.LockSupport.park(java.base@21.0.7/LockSupport.java:221)
+	at java.util.concurrent.locks.AbstractQueuedSynchronizer.acquire(java.base@21.0.7/AbstractQueuedSynchronizer.java:754)
+	at java.util.concurrent.locks.ReentrantLock$Sync.lock(java.base@21.0.7/ReentrantLock.java:153)
+	at java.util.concurrent.locks.ReentrantLock.lock(java.base@21.0.7/ReentrantLock.java:322)
+	at com.example.chunks.ChunkCache.get(ChunkCache.java:70)
+	at net.minecraft.client.Minecraft.tick(Minecraft.java:1800)
+	at net.minecraft.client.Minecraft.runTick(Minecraft.java:1220)
+	at net.minecraft.client.Minecraft.run(Minecraft.java:807)
+	at net.minecraft.client.main.Main.main(Main.java:230)
+
+"Chunk-Worker-1" #60 [60] daemon prio=5 os_prio=0 cpu=1500.00ms elapsed=101.50s tid=0x1 nid=60 runnable  [0x1]
+   java.lang.Thread.State: RUNNABLE
+	at com.example.chunks.ChunkCache.evict(ChunkCache.java:200)
+	at java.lang.Thread.run(java.base@21.0.7/Thread.java:1583)
+
+   Locked ownable synchronizers:
+	- <0x00000000eeee> (a java.util.concurrent.locks.ReentrantLock$NonfairSync)
+
+JNI global refs: 10, weak refs: 0
+
+
+
+==== next sample ====
+
+2026-12-05 19:58:54
+Full thread dump OpenJDK 64-Bit Server VM (21.0.7+6-LTS mixed mode):
+
+"Render thread" #2 [2] daemon prio=5 os_prio=0 cpu=5000.00ms elapsed=103.00s tid=0x1 nid=2 waiting on condition  [0x1]
+   java.lang.Thread.State: WAITING (parking)
+	at jdk.internal.misc.Unsafe.park(java.base@21.0.7/Native Method)
+	- parking to wait for  <0x00000000eeee> (a java.util.concurrent.locks.ReentrantLock$NonfairSync)
+	at java.util.concurrent.locks.LockSupport.park(java.base@21.0.7/LockSupport.java:221)
+	at java.util.concurrent.locks.AbstractQueuedSynchronizer.acquire(java.base@21.0.7/AbstractQueuedSynchronizer.java:754)
+	at java.util.concurrent.locks.ReentrantLock$Sync.lock(java.base@21.0.7/ReentrantLock.java:153)
+	at java.util.concurrent.locks.ReentrantLock.lock(java.base@21.0.7/ReentrantLock.java:322)
+	at com.example.chunks.ChunkCache.get(ChunkCache.java:70)
+	at net.minecraft.client.Minecraft.tick(Minecraft.java:1800)
+	at net.minecraft.client.Minecraft.runTick(Minecraft.java:1220)
+	at net.minecraft.client.Minecraft.run(Minecraft.java:807)
+	at net.minecraft.client.main.Main.main(Main.java:230)
+
+"Chunk-Worker-1" #60 [60] daemon prio=5 os_prio=0 cpu=3000.00ms elapsed=103.00s tid=0x1 nid=60 runnable  [0x1]
+   java.lang.Thread.State: RUNNABLE
+	at com.example.chunks.ChunkCache.evict(ChunkCache.java:200)
+	at java.lang.Thread.run(java.base@21.0.7/Thread.java:1583)
+
+   Locked ownable synchronizers:
+	- <0x00000000eeee> (a java.util.concurrent.locks.ReentrantLock$NonfairSync)
+
+JNI global refs: 10, weak refs: 0
+

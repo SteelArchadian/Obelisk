@@ -39,6 +39,7 @@ pub mod cfsite;
 pub mod rangejar;
 pub mod loaderid;
 pub mod bclibcfg;
+pub mod mcstop;
 
 use serde::Serialize;
 use std::collections::HashMap;

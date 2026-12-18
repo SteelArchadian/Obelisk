@@ -2,20 +2,21 @@
   import { crisp } from "./crisp";
   import { invoke } from "@tauri-apps/api/core";
   import { openUrl } from "@tauri-apps/plugin-opener";
-  import { ago, initials, tint, type FileInfo, type Item } from "./api";
-  import { app, toast, toastError } from "./state.svelte";
+  import { api, ago, initials, tint, type FileInfo, type Item } from "./api";
+  import { app, toast, toastError, pushOverlay, openBrowse } from "./state.svelte";
+  import { projectToHit } from "./install";
   import { settings } from "./settings.svelte";
   import Icon from "./Icon.svelte";
 
   type Info = { file: string; kind: "crash" | "jvm" | "log"; timeMs: number };
-  type Finding = { severity: "critical" | "warning" | "info"; title: string; detail: string; fix: string; action: string; target: string; lines?: string[] };
+  type Finding = { severity: "critical" | "warning" | "info"; title: string; detail: string; fix: string; action: string; target: string; lines?: string[]; needs?: string[] };
   type Suspect = { modId: string; fileName: string; reason: string; score: number };
   type Step = { seconds: number; phase: string; who: string; file: string; note: string; before: string; after: string };
   type Timeline = { startupS: number; worldS: number; steps: Step[]; byMod: { who: string; file: string; seconds: number }[] };
   type Group = { who: string; file: string; count: number; sample: string };
   type Noise = { label: string; count: number; from: string[] };
   type Diag = { file: string; kind: string; timeMs: number; headline: string; error: string; findings: Finding[]; suspects: Suspect[]; excerpt: string[]; maxMemoryMb: number;
-    timeline: Timeline | null; errorGroups: Group[]; noise: Noise[] };
+    timeline: Timeline | null; errorGroups: Group[]; noise: Noise[]; installed?: Record<string, string> };
   type Phase = { key: string; label: string; ms: number; idle: boolean };
   type Times = { clickMs: number; source: string; label: string; speedloader: boolean; phases: Phase[] };
   type Run = { id: string; label: string; startedMs: number; whole: any; findings: any[]; contenders: any[]; phases: string[]; html: string };
@@ -109,6 +110,9 @@
   const PHASE_COLOR: Record<string, string> = { launcher: "#8a7cf0", jvm: "#5aa2f2", mods: "#e5c84a", resources: "#f0a35e", join: "#4cc38a", leave: "#c47be0", quit: "#f2555a" };
   let run = $derived(pick?.type === "run" ? runs.find((r) => r.id === (pick as any).id) ?? null : null);
   const itemFor = (file: string) => mods.find((m) => m.fileName === file);
+  /** The name of a linked mod that is already installed (a version mismatch links the crashing mod to update it). */
+  // A linked mod that is installed (by its exact id, read from the jars), under its own display name.
+  const installedName = (id: string): string | null => diag?.installed?.[id] ?? null;
   // The analysis only knows mod ids ("windowportals"); show the names this profile uses ("Wormhole").
   const named = (text: string) => {
     for (const s of diag?.suspects ?? []) {
@@ -122,6 +126,44 @@
     AMD: "https://www.amd.com/en/support/download/drivers.html",
     Intel: "https://www.intel.com/content/www/us/en/support/detect.html",
   };
+
+  /** Open the page of a mod the crash says is missing, ready to install. A crash only names the mod id, which is
+   *  usually its Modrinth address; that page is used only if it's a mod for this profile's loader, otherwise Browse
+   *  searches for the id so the right one can be picked (user, 2026-12-05: "click it, install, move on"). */
+  let opening = $state("");
+  let openSeq = 0;
+  async function getMod(id: string) {
+    const seq = ++openSeq;
+    opening = id;
+    const loader = app.instances.find((i) => i.id === instanceId)?.loader.toLowerCase() ?? "";
+    // A page made for this loader wins. Fabric-only pages come second: they run on NeoForge through Connector and on
+    // Quilt as they are, and the project page offers that route. Fabric API on NeoForge is Forgified Fabric API.
+    const viaFabric = loader === "neoforge" || loader === "quilt";
+    const alias = loader === "neoforge" && /^fabric[-_]api$/i.test(id) ? ["forgified-fabric-api"] : [];
+    const find = async () => {
+      const pages = [];
+      for (const slug of [...new Set([...alias, id, id.replace(/_/g, "-")])]) {
+        const p = await api.project(slug).catch(() => null);
+        if (!p || p.project_type !== "mod") continue;
+        const ls: string[] = p.loaders ?? [];
+        if (!loader || ls.includes(loader)) return p;
+        if (viaFabric && ls.includes("fabric")) pages.push(p);
+      }
+      return pages[0] ?? null;
+    };
+    // A slow Modrinth never leaves the button stuck: after 8 s it searches instead.
+    const p = await Promise.race([find(), new Promise<null>((r) => setTimeout(() => r(null), 8000))]);
+    if (seq !== openSeq) return; // another click (or a newer one) took over
+    opening = "";
+    if (p) pushOverlay({ kind: "project", hit: projectToHit(p) });
+    else openBrowse("mod", id);
+  }
+  // Which view is open, as a plain string: a refresh that re-selects the same report doesn't count as leaving it.
+  const view = $derived(!pick ? "" : pick.type === "report" ? `r:${pick.file}` : pick.type === "run" ? `j:${pick.id}` : `t:${pick.at}`);
+  $effect(() => {
+    void instanceId; void file; void view;
+    return () => { openSeq++; opening = ""; }; // leaving this report drops a pending open
+  });
 
   async function act(f: Finding) {
     const inst = app.instances.find((i) => i.id === instanceId);
@@ -265,6 +307,16 @@
               <strong>{named(f.title)}</strong>
               {#if f.detail}<p>{named(f.detail)}</p>{/if}
               {#if f.fix}<p class="fix"><b>What to do:</b> {named(f.fix)}</p>{/if}
+              {#if f.needs?.length}
+                <div class="needs">
+                  {#each f.needs as id (id)}
+                    {@const have = installedName(id)}
+                    <button class="primary" disabled={opening === id}
+                      title={have ? `Open ${have}'s page to get the version that fits` : `Open ${id}'s page to install it`}
+                      onclick={() => getMod(id)}>{opening === id ? "Opening…" : have ? `Update ${have}` : `Get ${id}`}</button>
+                  {/each}
+                </div>
+              {/if}
             </div>
             {#if f.action && (f.action !== "disable" || itemFor(f.target)?.enabled)}
               <button class="primary" onclick={() => act(f)}>{f.action === "disable" ? `Disable ${itemFor(f.target)?.name ?? "mod"}` : ACTION_LABEL[f.action]}</button>
@@ -497,6 +549,7 @@
   .ftext { flex: 1; min-width: 0; }
   .ftext p { margin: 4px 0 0; color: var(--text-2); white-space: pre-line; line-height: 1.45; }
   .ftext .fix { color: var(--text); }
+  .needs { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
   h3 { margin: 10px 0 0; font-size: 15px; }
   .suspects { display: flex; flex-direction: column; gap: 6px; }
   .suspect { display: flex; align-items: center; gap: 12px; background: var(--panel); border-radius: 8px; padding: 10px 14px; }

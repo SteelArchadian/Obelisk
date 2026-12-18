@@ -116,11 +116,18 @@ async fn install_inner(app: &tauri::AppHandle, u: Update) -> Result<(), String> 
     }, || {}).await.map_err(|e| format!("couldn't download the update: {e}"))?;
     let notes = serde_json::to_vec(&Available::from(&u)).unwrap_or_default();
     let _ = std::fs::write(crate::datadir::root().join(WHATS_NEW), notes);
-    remember_window(app);
+    let hid = remember_window(app, &u.version);
     super::control::stop();
     // On Windows this starts the installer quietly (it starts the new Obelisk when done) and ends this process.
     u.install(bytes).map_err(|e| {
         let _ = std::fs::remove_file(crate::datadir::root().join(WHATS_NEW));
+        // No relaunch is coming: a start in the next 2 minutes is the user's again (12-05 review r3 #5).
+        let _ = std::fs::remove_file(crate::datadir::root().join(RESUME));
+        super::control::restore(); // this Obelisk keeps running: the chats need to find it again (r4 #14)
+        // The start-up window was hidden for the install: back, in front only if the user is still waiting.
+        if let Some((tick, handed, cursor)) = hid {
+            if let Some(w) = app.get_webview_window(WINDOW) { crate::presence::show(&w, crate::presence::may_return_front(Some(tick), handed, cursor), false); }
+        }
         format!("couldn't install the update: {e}")
     })?;
     app.restart();
@@ -172,14 +179,38 @@ const RESUME: &str = "resume-window.json";
 
 /// How Obelisk's window was when an update began (often one the user didn't start, while working in another app),
 /// so the new version comes back the same way instead of jumping in front of them.
-fn remember_window(app: &tauri::AppHandle) {
-    let Some(w) = app.get_webview_window("main") else { return };
-    let state = if !w.is_visible().unwrap_or(false) { "hidden" }
+/// Some((input tick, window in front)) when the start-up window was hidden for a start the user made ("front").
+fn remember_window(app: &tauri::AppHandle, to: &str) -> Option<(u32, isize, Option<(i32, i32)>)> {
+    let w = app.get_webview_window("main")?;
+    // During the start-up window the main window is still hidden but about to open (open_main): the update found at
+    // start must not leave a start the user made in the tray (12-05 review r3 #4). A start the user made comes back in
+    // front unless they went on to something else meanwhile (r4 #13, r5 #10); any other, behind. Whether the start-up
+    // window shows is no proof: a quiet start's may too (r5 #12).
+    let state = if app.get_webview_window(WINDOW).is_some() { if crate::presence::user_start_kept() { "front" } else { "behind" } }
+        else if !w.is_visible().unwrap_or(false) { "hidden" }
         else if w.is_minimized().unwrap_or(false) { "minimized" }
         else if w.is_focused().unwrap_or(false) { "focused" }
         else { "behind" };
+    // A start the user made: the start-up window goes first, so the window Windows puts in front then is known (the
+    // app they were in). Input after that is weighed against it when the new version opens (r6 #8).
+    let mut hid = None;
+    if state == "front" {
+        if let Some(s) = app.get_webview_window(WINDOW) {
+            let _ = s.hide();
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            hid = Some((crate::presence::last_input_tick(), crate::presence::foreground(), crate::presence::cursor_pos()));
+        }
+    }
+    let (tick, handed, cursor) = hid.unwrap_or((crate::presence::last_input_tick(), 0, None));
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let _ = std::fs::write(crate::datadir::root().join(RESUME), serde_json::json!({ "state": state, "at": at }).to_string());
+    let _ = std::fs::write(crate::datadir::root().join(RESUME), serde_json::json!({ "state": state, "at": at, "to": to, "tick": tick, "handed": handed as i64,
+        "cx": cursor.map(|c| c.0), "cy": cursor.map(|c| c.1) }).to_string());
+    hid
+}
+
+/// The note was left by the update to this very version (r4 #14). A note without one is from an older Obelisk: kept.
+fn for_this(v: &serde_json::Value) -> bool {
+    v["to"].as_str().is_none_or(|t| t == env!("CARGO_PKG_VERSION"))
 }
 
 /// Right after an update: bring the window back as it was, without the start-up window. False on a normal start.
@@ -188,7 +219,9 @@ pub fn resume_window(app: &tauri::AppHandle) -> bool {
     let Some(v) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { return false };
     let _ = std::fs::remove_file(&path);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    if now.saturating_sub(v["at"].as_u64().unwrap_or(0)) > 15 * 60 {
+    // The user opened it themself (an update whose relaunch failed left the file), or the note is for another version
+    // (the install never took): a normal start, in front.
+    if crate::presence::user_started() || !for_this(&v) || now.saturating_sub(v["at"].as_u64().unwrap_or(0)) > 15 * 60 {
         return false;
     }
     // In front only if the user is at Obelisk when it comes back; else behind their app, or minimized as it was.
@@ -197,6 +230,13 @@ pub fn resume_window(app: &tauri::AppHandle) -> bool {
         crate::presence::show(&w, false, min);
     };
     match v["state"].as_str().unwrap_or("") {
+        "front" => if let Some(w) = app.get_webview_window("main") {
+            crate::winplace::shown();
+            // No tick (a note from an older version): input is assumed, the strict check (r6 #9).
+            crate::presence::show(&w, crate::presence::may_return_front(v["tick"].as_u64().map(|t| t as u32),
+                v["handed"].as_i64().unwrap_or(0) as isize,
+                v["cx"].as_i64().zip(v["cy"].as_i64()).map(|(x, y)| (x as i32, y as i32))), false);
+        },
         "focused" | "behind" => quietly(false),
         "minimized" => quietly(true),
         _ => {} // it was in the tray: it stays there
@@ -208,7 +248,8 @@ pub fn resume_window(app: &tauri::AppHandle) -> bool {
 /// window can't be made, or its page never answers, Obelisk opens anyway.
 pub fn start_window(app: &tauri::AppHandle) {
     // Started by a chat or an installer, not the user: the start-up window works unseen and Obelisk opens behind.
-    let seen = crate::presence::started_by_user() || crate::presence::user_here();
+    // A quiet start (a chat's, the logon entry, an update's relaunch) never shows on the guess that the user is here (r5 #12).
+    let seen = crate::presence::started_by_user() || !crate::presence::quiet_start() && crate::presence::user_here();
     let made = tauri::WebviewWindowBuilder::new(app, WINDOW, tauri::WebviewUrl::App("updater".into()))
         .title("Obelisk")
         .inner_size(300.0, 340.0)
@@ -221,9 +262,8 @@ pub fn start_window(app: &tauri::AppHandle) {
         .focused(seen)
         .background_color(tauri::window::Color(0x16, 0x17, 0x1a, 0xff))
         .build();
-    if made.is_err() {
-        return open_main(app);
-    }
+    let Ok(made) = made else { return open_main(app) };
+    crate::presence::hold(&made);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(20)).await;
